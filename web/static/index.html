@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="无人机飞行条件助手原型">
+  <title>无人机飞行条件助手</title>
+  <link rel="stylesheet" href="drone.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">U</span><div><strong>无人机飞行条件助手</strong><small>原型工作台</small></div></div>
+    <span class="model" id="model-status">正在读取模型配置</span>
+  </header>
+  <main class="workspace">
+    <section class="notice" role="note">
+      <strong>飞行判定尚未接入</strong>
+      <p>当前版本不查询权威空域或禁飞数据，也不判断“可飞 / 禁飞”。请勿依据 AI 回复起飞；正式飞行前请核对官方空域与管理平台信息。</p>
+    </section>
+    <section class="chat" aria-label="助手对话">
+      <div class="chat-heading"><h1>飞行前信息咨询</h1><p>可询问检查项目或天气信息；系统会把未知事项明确标出。</p></div>
+      <div id="messages" class="messages" aria-live="polite">
+        <article class="message assistant"><span class="speaker">助手</span><p>你好。我可以协助整理飞行前核查事项或查询天气，但目前不能确认某地点是否允许飞行。</p></article>
+      </div>
+      <form id="chat-form" class="composer">
+        <label class="visually-hidden" for="chat-input">输入问题</label>
+        <textarea id="chat-input" rows="2" maxlength="2000" placeholder="例如：飞行前通常需要核对哪些信息？" required></textarea>
+        <button id="send-button" type="submit" aria-label="发送问题">发送</button>
+      </form>
+      <p id="error" class="error" role="alert" hidden></p>
+    </section>
+  </main>
+  <script src="drone.js?v=1.6.1"></script>
+</body>
+</html>

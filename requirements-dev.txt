@@ -1,0 +1,9 @@
+# 开发依赖：锁定精确版本，保证 CI 中 ruff / black 检查结果可复现
+# （浮动版本曾导致新版本工具引入新规则后 CI 漂移失败）
+pytest==7.4.4
+pytest-asyncio==0.23.8
+pytest-cov>=4.0.0,<8.0.0
+httpx==0.28.1
+black==23.12.1
+ruff==0.17.4
+mypy==1.20.2

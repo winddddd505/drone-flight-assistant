@@ -1,0 +1,328 @@
+"""无人机飞行条件助手原型（ReAct + 持久化记忆 + 流式事件）。
+
+在 LangGraph ``create_react_agent`` 之上提供：
+
+- **会话记忆**：使用本地文件；未显式传
+  ``chat_history`` 时按 ``session_id`` 自动加载历史并在每轮后落盘；
+- **历史窗口**：向模型传入最近 ``AGENT_HISTORY_LIMIT`` 条消息；
+- **可观测性**：每轮记录耗时与 token 用量（:class:`TokenUsageHandler`）；
+- **流式事件**：``astream_chat`` 按 token / 工具事件逐步产出，
+  供 SSE 端点与 Web UI 做进度展示；
+- **安全边界**：当前没有空域规则数据源或无人机判定引擎，不会给出可飞许可。
+"""
+import time
+from collections.abc import AsyncGenerator
+from typing import Optional
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.prebuilt import create_react_agent
+
+from src.config.llm import build_chat_model
+from src.config.settings import get_settings, require_api_keys
+from src.memory.base import BaseMemory
+from src.memory.file_memory import FileMemory
+from src.tools import get_assistant_tools
+from src.utils.logger import logger
+from src.utils.telemetry import TokenUsageHandler
+
+SYSTEM_PROMPT = """你是无人机飞行条件助手的原型。
+
+你可以帮助用户整理飞行前需要核对的信息，也可以查询天气和天气预报。当前系统
+尚未接入权威空域/禁限飞数据，也没有经过验证的机型、法规和气象判定规则，因此：
+- 绝不能仅凭天气、地图、常识或用户描述判断“可以飞”“允许起飞”或给出飞行许可；
+- 信息不足、数据源不可用或空域状态未知时，明确回答“无法确认”，并说明需核对官方渠道；
+- 对可飞性问题，只能给出核验清单及已查询到的数据，注明其局限和时效性；
+- 不得编造空域状态、法规结论、气象阈值或官方许可。
+
+用简洁、清楚的中文回答，并区分已核验事实、用户提供的信息和待核验事项。"""
+
+CHAT_ERROR_FALLBACK = "抱歉，处理您的请求时出错，请稍后重试。"
+EMPTY_RESPONSE_FALLBACK = "抱歉，未能生成响应，请换个说法再试。"
+
+def _default_memory() -> BaseMemory:
+    """构建默认文件会话记忆。"""
+    return FileMemory()
+
+
+class TravelAssistant:
+    """无人机飞行条件助手原型。"""
+
+    def __init__(
+        self,
+        memory: Optional[BaseMemory] = None,
+        history_summarizer=None,
+    ):
+        # 显式校验 API Key，给出清晰错误而非晦涩的下游异常
+        require_api_keys()
+
+        self.tools = get_assistant_tools()
+        self.llm = self._init_llm()
+        self.agent = self._create_agent()
+        # 会话记忆：本地文件持久化。
+        self.memory: BaseMemory = memory or _default_memory()
+
+    def _init_llm(self):
+        return build_chat_model()
+
+    def _create_agent(self):
+        return create_react_agent(
+            model=self.llm,
+            tools=self.tools,
+            prompt=SystemMessage(content=SYSTEM_PROMPT),
+        )
+
+    # ------------------------------------------------------------------
+    # 消息构建（chat 与 astream_chat 共用）
+    # ------------------------------------------------------------------
+    def _build_messages(
+        self,
+        history_dicts: list,
+        user_input: str,
+        session_id: str,
+        maintain_profile: bool,
+    ) -> list:
+        """构建本轮发送给 agent 的消息序列。
+
+        顺序：[最近的对话历史] + [当前输入]。
+        """
+        limit = get_settings().AGENT_HISTORY_LIMIT
+        history = history_dicts[-limit:] if limit > 0 else history_dicts
+        messages = []
+        for item in history:
+            if item.get("role") == "user":
+                messages.append(HumanMessage(content=item.get("content", "")))
+            elif item.get("role") == "assistant":
+                messages.append(AIMessage(content=item.get("content", "")))
+        messages.append(HumanMessage(content=user_input))
+        return messages
+
+    def _load_history(self, chat_history: Optional[list], session_id: str) -> list:
+        """显式传入优先，否则回退到持久化记忆。"""
+        if chat_history is not None:
+            return chat_history
+        return self.memory.get_messages(session_id, limit=0)
+
+    def _persist_turn(self, session_id: str, user_input: str, response: str) -> None:
+        self.memory.add_messages(
+            session_id,
+            [
+                {"role": "user", "content": user_input},
+                {"role": "assistant", "content": response},
+            ],
+        )
+
+    # ------------------------------------------------------------------
+    # 同步对话
+    # ------------------------------------------------------------------
+    def chat(
+        self,
+        user_input: str,
+        chat_history: Optional[list] = None,
+        session_id: str = "default",
+    ) -> str:
+        """与无人机飞行条件助手原型对话（阻塞式）。
+
+        Args:
+            user_input: 用户输入。
+            chat_history: 对话历史（优先级高于 session_id 持久化记忆），
+                格式 ``[{"role": "user"|"assistant", "content": "..."}]``。
+                传入 None 时自动从持久化记忆按 session_id 加载。
+            session_id: 会话标识，用于持久化记忆读写。
+
+        Returns:
+            助手回复文本。
+        """
+        history_dicts = self._load_history(chat_history, session_id)
+        messages = self._build_messages(
+            history_dicts, user_input, session_id, maintain_profile=chat_history is None
+        )
+
+        usage = TokenUsageHandler(session_id=session_id)
+        try:
+            started = time.monotonic()
+            result = self.agent.invoke(
+                {"messages": messages},
+                config={
+                    "recursion_limit": get_settings().AGENT_RECURSION_LIMIT,
+                    "callbacks": [usage],
+                },
+            )
+            response = self._extract_response(result)
+            usage.log()
+            logger.info(
+                "Agent 对话完成 session=%s 耗时=%.2fs 输入长度=%d 输出长度=%d",
+                session_id,
+                time.monotonic() - started,
+                len(user_input),
+                len(response or ""),
+            )
+        except Exception as e:
+            logger.error("Agent 调用失败: %s", e, exc_info=True)
+            return CHAT_ERROR_FALLBACK
+
+        if not response:
+            # 无有效 AI 回复：返回兜底文案但不落盘，避免把占位文案当真实回复持久化
+            return EMPTY_RESPONSE_FALLBACK
+
+        # 持久化本轮对话（仅当未显式传入 chat_history 时，避免与外部状态重复写入）
+        if chat_history is None:
+            self._persist_turn(session_id, user_input, response)
+
+        return response
+
+    # ------------------------------------------------------------------
+    # 流式对话
+    # ------------------------------------------------------------------
+    async def astream_chat(
+        self,
+        user_input: str,
+        chat_history: Optional[list] = None,
+        session_id: str = "default",
+    ) -> AsyncGenerator[dict, None]:
+        """流式对话：逐步产出事件供 SSE / Web UI 消费。
+
+        事件格式::
+
+            {"type": "tool_start", "name": "查询实时天气"}
+            {"type": "token",     "content": "北京"}
+            {"type": "final",     "content": "完整回复文本"}   # 最后一个事件
+            {"type": "error",     "message": "用户可读错误"}   # 异常时取代 final
+
+        记忆语义与 :meth:`chat` 完全一致。
+        """
+        history_dicts = self._load_history(chat_history, session_id)
+        messages = self._build_messages(
+            history_dicts, user_input, session_id, maintain_profile=chat_history is None
+        )
+
+        final_text: Optional[str] = None
+        try:
+            async for event in self.agent.astream_events(
+                {"messages": messages},
+                version="v2",
+                config={"recursion_limit": get_settings().AGENT_RECURSION_LIMIT},
+            ):
+                etype = event.get("event")
+                if etype == "on_tool_start":
+                    yield {"type": "tool_start", "name": event.get("name", "")}
+                elif etype == "on_tool_end":
+                    yield {"type": "tool_end", "name": event.get("name", "")}
+                elif etype == "on_chat_model_stream":
+                    chunk = (event.get("data") or {}).get("chunk")
+                    content = getattr(chunk, "content", "")
+                    if isinstance(content, str) and content:
+                        yield {"type": "token", "content": content}
+                elif etype == "on_chat_model_end":
+                    output = (event.get("data") or {}).get("output")
+                    if output is None or getattr(output, "tool_calls", None):
+                        continue
+                    text = self._content_to_text(getattr(output, "content", ""))
+                    if text:
+                        final_text = text
+        except Exception as e:
+            logger.error("Agent 流式调用失败: %s", e, exc_info=True)
+            yield {"type": "error", "message": CHAT_ERROR_FALLBACK}
+            return
+
+        if not final_text:
+            yield {"type": "final", "content": EMPTY_RESPONSE_FALLBACK}
+            return
+
+        # 持久化语义与 chat() 一致：显式传 history 的调用方自管状态
+        if chat_history is None:
+            self._persist_turn(session_id, user_input, final_text)
+
+        yield {"type": "final", "content": final_text}
+
+    # ------------------------------------------------------------------
+    # 结果提取
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_response(result) -> Optional[str]:
+        """从 agent.invoke 结果中提取最后一条 AI 文本消息。
+
+        兼容 ``AIMessage.content`` 为 ``str`` 或内容块 list 两种形态；
+        无有效 AI 消息时返回 ``None``（由调用方决定兜底文案，且不落盘）。
+        """
+        output_messages = result.get("messages", []) if isinstance(result, dict) else []
+        for msg in reversed(output_messages):
+            if not isinstance(msg, AIMessage):
+                continue
+            content = TravelAssistant._content_to_text(msg.content)
+            if content:
+                return content
+        return None
+
+    @staticmethod
+    def _content_to_text(content) -> str:
+        """把 LangChain 消息 content 统一转为纯文本。
+
+        content 可能是 ``str``，也可能是内容块 list（如 ``[{"type": "text",
+        "text": "..."}, ...]``）。
+        """
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(block.get("text", ""))
+                elif isinstance(block, str):
+                    parts.append(block)
+            return "".join(parts)
+        return ""
+
+    # ------------------------------------------------------------------
+    # 记忆管理辅助方法
+    # ------------------------------------------------------------------
+    def clear_memory(self, session_id: str = "default") -> None:
+        """清空指定会话的会话记忆。"""
+        self.memory.clear(session_id)
+
+    # ------------------------------------------------------------------
+    # 异步对话
+    # ------------------------------------------------------------------
+    async def achat(
+        self,
+        user_input: str,
+        chat_history: Optional[list] = None,
+        session_id: str = "default",
+    ) -> str:
+        """``chat`` 的异步版本（LangGraph ``ainvoke``，工具在执行器中运行）。
+
+        记忆和 token 观测语义与同步版一致。
+        """
+        history_dicts = self._load_history(chat_history, session_id)
+        messages = self._build_messages(
+            history_dicts, user_input, session_id, maintain_profile=chat_history is None
+        )
+
+        usage = TokenUsageHandler(session_id=session_id)
+        try:
+            started = time.monotonic()
+            result = await self.agent.ainvoke(
+                {"messages": messages},
+                config={
+                    "recursion_limit": get_settings().AGENT_RECURSION_LIMIT,
+                    "callbacks": [usage],
+                },
+            )
+            response = self._extract_response(result)
+            usage.log()
+            logger.info(
+                "Agent 异步对话完成 session=%s 耗时=%.2fs 输入长度=%d 输出长度=%d",
+                session_id,
+                time.monotonic() - started,
+                len(user_input),
+                len(response or ""),
+            )
+        except Exception as e:
+            logger.error("Agent 异步调用失败: %s", e, exc_info=True)
+            return CHAT_ERROR_FALLBACK
+
+        if not response:
+            return EMPTY_RESPONSE_FALLBACK
+
+        if chat_history is None:
+            self._persist_turn(session_id, user_input, response)
+        return response
