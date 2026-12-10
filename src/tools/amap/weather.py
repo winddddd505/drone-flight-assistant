@@ -1,67 +1,138 @@
-from typing import Any, Optional
+"""和风天气适配器；保留原导入路径以兼容现有 API 和 Agent。"""
+import asyncio
+import hashlib
+import math
+import re
+from datetime import date
+from typing import Any
+
+import requests
 
 from src.config.settings import get_settings
-from src.utils.http import acached_json_get, cached_json_get
-from src.utils.logger import logger
+from src.utils.http import TTLCache, get_session
 
 
-class AmapWeatherError(RuntimeError):
-    """天气接口失败时携带高德错误码与说明（不包含请求密钥）。"""
+class WeatherError(RuntimeError):
+    """可安全展示给用户的天气错误，不包含密钥或完整请求。"""
+
+
+AmapWeatherError = WeatherError  # 兼容旧异常导入
+_weather_cache = TTLCache()
+
+
+def coordinate(text: str) -> str | None:
+    """识别经度,纬度；不猜测地点或转换坐标系。"""
+    if ',' not in text:
+        return None
+    try:
+        lon, lat = map(float, text.split(','))
+    except ValueError:
+        raise WeatherError('坐标格式应为 经度,纬度，例如 116.41,39.92。') from None
+    if not (math.isfinite(lon) and math.isfinite(lat) and -180 <= lon <= 180 and -90 <= lat <= 90):
+        raise WeatherError('经纬度超出有效范围。')
+    return f'{lon:.12g},{lat:.12g}'
 
 
 class WeatherTool:
-    BASE_URL = "https://restapi.amap.com/v3/weather/weatherInfo"
+    @staticmethod
+    def _request(path: str, params: dict) -> dict:
+        settings = get_settings()
+        host = settings.QWEATHER_API_HOST.strip().removeprefix('https://').rstrip('/')
+        key = settings.QWEATHER_API_KEY.strip()
+        if not key or not host:
+            raise WeatherError('请在项目根目录 .env 中填写 QWEATHER_API_HOST 和 QWEATHER_API_KEY，然后重启服务。')
+        if not re.fullmatch(r'(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.qweatherapi\.com|(?:dev)?api\.qweather\.com)', host):
+            raise WeatherError('QWEATHER_API_HOST 应填写和风控制台提供的 API Host 域名，不要填写接口路径。')
+        cache_key = hashlib.sha256(repr((host, key, path, sorted(params.items()))).encode()).hexdigest()
+        cached = _weather_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            response = get_session().get(
+                f'https://{host}{path}', params=params,
+                headers={'X-QW-Api-Key': key}, timeout=settings.HTTP_TIMEOUT,
+                allow_redirects=False,
+            )
+            if response.status_code != 200:
+                status = response.status_code
+                hints = {401: '请检查 API Key 与 API Host 是否匹配', 403: '请检查凭据权限及订阅', 429: '请求频率或额度受限'}
+                raise WeatherError(f'和风天气请求失败（HTTP {status}）：{hints.get(status, "请检查服务状态或接口权限")}。')
+            data = response.json()
+        except (requests.RequestException, ValueError):
+            raise WeatherError('和风天气请求失败，请检查网络、API Host 或响应格式。') from None
+        if not isinstance(data, dict) or str(data.get('code')) != '200':
+            code = str(data.get('code', '未知')) if isinstance(data, dict) else '未知'
+            hints = {'404': '未找到天气或地点，请提供准确城市或经纬度', '401': '认证失败，请检查 API Key', '403': '请检查接口权限', '429': '请求频率或额度受限'}
+            raise WeatherError('和风天气接口错误：' + hints.get(code, '服务未返回成功数据，请检查配置和服务状态') + '。')
+        _weather_cache.set(cache_key, data, ttl=min(settings.CACHE_TTL, 300))
+        return data
 
     @classmethod
-    def get_weather(
-        cls, city: str, extensions: str = "base"
-    ) -> Optional[dict[str, Any]]:
-        params = {
-            "key": get_settings().AMAP_API_KEY,
-            "city": city,
-            "extensions": extensions,
-        }
-        cache_key = f"weather:{extensions}:{city}"
-        data = cached_json_get(cls.BASE_URL, params, cache_key=cache_key)
-        if data and data.get("status") == "1":
-            return data
-        if data:
-            info = str(data.get("info", "未知错误"))
-            infocode = str(data.get("infocode", "未知"))
-            logger.error("高德天气API错误: infocode=%s info=%s", infocode, info)
-            raise AmapWeatherError(f"高德天气接口返回错误 {infocode}: {info}")
-        raise AmapWeatherError("高德天气接口请求失败，请检查网络连接或服务端配置。")
+    def _location(cls, city: str) -> tuple[str, str]:
+        city = city.strip()
+        if not city:
+            raise WeatherError('请提供城市名称或经度,纬度。')
+        coord = coordinate(city)
+        if coord:
+            return coord, f'坐标 {coord} 附近'
+        if re.fullmatch(r'\d{9,}', city):
+            return city, f'和风 Location ID {city}'
+        data = cls._request('/geo/v2/city/lookup', {'location': city, 'lang': 'zh', 'number': 10})
+        locations = data.get('location')
+        if not isinstance(locations, list) or not locations:
+            raise WeatherError('未找到该地点，请提供经纬度；城市搜索不能精确定位农场等场所。')
+        if len(locations) != 1:
+            raise WeatherError('找到多个候选地点，请补充准确经纬度，避免查询到同名城市。')
+        item = locations[0]
+        if not isinstance(item, dict) or not item.get('id'):
+            raise WeatherError('和风城市搜索未返回有效位置。')
+        label = '/'.join(str(item[k]) for k in ('adm1', 'adm2', 'name') if item.get(k))
+        return item['id'], label + '（城市代表点）'
 
     @classmethod
-    async def aget_weather(
-        cls, city: str, extensions: str = "base"
-    ) -> Optional[dict[str, Any]]:
-        """:meth:`get_weather` 的异步版本（缓存/负缓存语义一致）。"""
-        params = {
-            "key": get_settings().AMAP_API_KEY,
-            "city": city,
-            "extensions": extensions,
-        }
-        cache_key = f"weather:{extensions}:{city}"
-        data = await acached_json_get(cls.BASE_URL, params, cache_key=cache_key)
-        if data and data.get("status") == "1":
-            return data
-        if data:
-            info = str(data.get("info", "未知错误"))
-            infocode = str(data.get("infocode", "未知"))
-            logger.error("高德天气API错误: infocode=%s info=%s", infocode, info)
-            raise AmapWeatherError(f"高德天气接口返回错误 {infocode}: {info}")
-        raise AmapWeatherError("高德天气接口请求失败，请检查网络连接或服务端配置。")
+    def get_weather(cls, city: str, extensions: str = 'base') -> dict[str, Any]:
+        location, label = cls._location(city)
+        forecast = extensions == 'all'
+        data = cls._request('/v7/weather/3d' if forecast else '/v7/weather/now',
+                            {'location': location, 'lang': 'zh', 'unit': 'm'})
+        if not forecast:
+            now = data.get('now')
+            if not isinstance(now, dict) or not now:
+                raise WeatherError('和风天气未返回有效实时天气。')
+            return {'status': '1', 'source': '和风天气', 'lives': [{
+                'city': label, 'weather': now.get('text', '未知'),
+                'temperature': now.get('temp', '未知'), 'winddirection': now.get('windDir', '未知'),
+                'windpower': now.get('windScale', '未知'), 'humidity': now.get('humidity', '未知'),
+                'reporttime': now.get('obsTime', '未知'), 'windspeed': now.get('windSpeed', '未知'),
+                'precip': now.get('precip', '未知'), 'visibility': now.get('vis', '未知'),
+            }]}
+        daily = data.get('daily')
+        if not isinstance(daily, list) or not daily:
+            raise WeatherError('和风天气未返回有效预报。')
+        casts = []
+        for day in daily:
+            try:
+                week = str(date.fromisoformat(day['fxDate']).isoweekday())
+            except (KeyError, ValueError, TypeError):
+                raise WeatherError('和风天气预报日期无效。') from None
+            casts.append({'date': day['fxDate'], 'week': week,
+                          'dayweather': day.get('textDay', '未知'), 'nightweather': day.get('textNight', '未知'),
+                          'daytemp': day.get('tempMax', '未知'), 'nighttemp': day.get('tempMin', '未知'),
+                          'daywind': day.get('windDirDay', '未知'), 'daypower': day.get('windScaleDay', '未知')})
+        return {'status': '1', 'source': '和风天气', 'forecasts': [{'city': label, 'casts': casts}]}
 
     @classmethod
-    async def aget_weather_forecast(cls, city: str) -> Optional[dict[str, Any]]:
-        """获取未来4天天气预报（异步版）"""
-        return await cls.aget_weather(city, extensions="all")
+    async def aget_weather(cls, city: str, extensions: str = 'base') -> dict[str, Any]:
+        # 在线程执行带重试和缓存的同步请求，避免阻塞 API 事件循环。
+        return await asyncio.to_thread(cls.get_weather, city, extensions)
 
     @classmethod
-    def get_weather_forecast(cls, city: str) -> Optional[dict[str, Any]]:
-        """获取未来4天天气预报"""
-        return cls.get_weather(city, extensions="all")
+    def get_weather_forecast(cls, city: str) -> dict[str, Any]:
+        return cls.get_weather(city, extensions='all')
+
+    @classmethod
+    async def aget_weather_forecast(cls, city: str) -> dict[str, Any]:
+        return await cls.aget_weather(city, extensions='all')
 
     @classmethod
     def format_weather_info(cls, weather_data: dict[str, Any]) -> str:
@@ -78,10 +149,14 @@ class WeatherTool:
 📍 城市：{live.get('city', '未知')}
 🌡️ 天气：{live.get('weather', '未知')}
 🌡️ 温度：{live.get('temperature', '未知')}℃
-💨 风向：{live.get('winddirection', '未知')}风
+💨 风向：{live.get('winddirection', '未知')}
 💨 风力：{live.get('windpower', '未知')}级
 💧 湿度：{live.get('humidity', '未知')}%
-🕐 发布时间：{live.get('reporttime', '未知')}
+💨 风速：{live.get('windspeed', '未知')} km/h
+🌧️ 过去1小时降水：{live.get('precip', '未知')} mm
+👁️ 能见度：{live.get('visibility', '未知')} km
+📡 来源：和风天气（非飞行许可）
+🕐 观测时间：{live.get('reporttime', '未知')}
 """.strip()
         return result
 

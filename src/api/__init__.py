@@ -2,7 +2,7 @@
 
 约定：
 - 成功响应：HTTP 200 + ``{"status": "ok", ...}``；
-- 上游（高德 / LLM）失败：HTTP 502 + ``{"status": "error", "message": ...}``；
+- 上游（和风天气 / LLM）失败：HTTP 502 + ``{"status": "error", "message": ...}``；
 - 客户端参数错误（定位失败、校验失败）：HTTP 400 / 422；
 - 可选鉴权：设置环境变量 ``API_AUTH_TOKEN`` 后，所有端点要求
   ``Authorization: Bearer <token>``（未设置时不启用，便于本地开发）；
@@ -203,11 +203,11 @@ async def get_weather(city: str, forecast: bool = False):
         if forecast:
             data = await WeatherTool.aget_weather_forecast(city)
             if not data:
-                raise AmapWeatherError("高德天气接口未返回有效数据。")
+                raise AmapWeatherError("和风天气天气接口未返回有效数据。")
             return {"status": "ok", "data": WeatherTool.format_forecast_info(data)}
         data = await WeatherTool.aget_weather(city)
         if not data:
-            raise AmapWeatherError("高德天气接口未返回有效数据。")
+            raise AmapWeatherError("和风天气天气接口未返回有效数据。")
         return {"status": "ok", "data": WeatherTool.format_weather_info(data)}
     except AmapWeatherError as exc:
         logger.warning("天气查询失败 city=%s forecast=%s: %s", city, forecast, exc)

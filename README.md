@@ -17,7 +17,8 @@
 LLM_PROVIDER=qwen
 LLM_API_KEY=你的百炼API_KEY
 LLM_MODEL=qwen-plus
-AMAP_API_KEY=你的高德Web服务API_KEY
+QWEATHER_API_HOST=你的专属域名.qweatherapi.com
+QWEATHER_API_KEY=你的和风天气API_KEY
 APP_NAME=无人机飞行条件助手
 ```
 
@@ -31,7 +32,7 @@ APP_NAME=无人机飞行条件助手
 .\.venv\Scripts\python.exe -m uvicorn src.api.main:app --reload
 ```
 
-浏览器访问 `http://127.0.0.1:8000/web/`；API 文档在 `http://127.0.0.1:8000/docs`。聊天接口初始化需要可用的大模型和高德 Key。
+浏览器访问 `http://127.0.0.1:8000/web/`；API 文档在 `http://127.0.0.1:8000/docs`。聊天接口初始化需要大模型 Key；天气查询另需和风 API Host 和 Key。配置后重启服务。
 
 ## 多轮对话与记忆
 

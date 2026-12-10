@@ -5,7 +5,8 @@ services:
       - "8000:8000"
     environment:
       - ZHIPUAI_API_KEY=${ZHIPUAI_API_KEY}
-      - AMAP_API_KEY=${AMAP_API_KEY}
+      - QWEATHER_API_HOST=${QWEATHER_API_HOST}
+      - QWEATHER_API_KEY=${QWEATHER_API_KEY}
       - API_AUTH_TOKEN=${API_AUTH_TOKEN:-}
     volumes:
       - .env:/app/.env:ro
@@ -25,7 +26,8 @@ services:
       - "8501:8501"
     environment:
       - ZHIPUAI_API_KEY=${ZHIPUAI_API_KEY}
-      - AMAP_API_KEY=${AMAP_API_KEY}
+      - QWEATHER_API_HOST=${QWEATHER_API_HOST}
+      - QWEATHER_API_KEY=${QWEATHER_API_KEY}
     volumes:
       - .env:/app/.env:ro
       - memory:/app/memory

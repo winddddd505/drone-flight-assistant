@@ -32,7 +32,8 @@ def test_chat_uses_assistant():
 
 
 def test_chat_rejects_empty_message():
-    response = _client().post("/chat", json={"message": ""})
+    with patch("src.agents.travel_assistant.TravelAssistant"):
+        response = _client().post("/chat", json={"message": ""})
     assert response.status_code == 422
 
 

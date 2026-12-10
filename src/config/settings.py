@@ -14,7 +14,8 @@ class Settings(BaseSettings):
     ZHIPUAI_API_KEY: str = ""
     ZHIPUAI_MODEL: str = "glm-5.1"
     ZHIPUAI_BASE_URL: str = "https://open.bigmodel.cn/api/paas/v4/"
-    AMAP_API_KEY: str = ""
+    QWEATHER_API_HOST: str = ""
+    QWEATHER_API_KEY: str = ""
     APP_NAME: str = "无人机飞行条件助手"
     DEBUG: bool = False
 
@@ -30,7 +31,7 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = ""  # 未设置时回退 ZHIPUAI_EMBEDDING_MODEL
 
     # 网络 / 缓存调优
-    HTTP_TIMEOUT: int = 10  # 高德 API 请求超时（秒）
+    HTTP_TIMEOUT: int = 10  # 天气 API 请求超时（秒）
     HTTP_MAX_RETRIES: int = 3  # 失败重试次数
     CACHE_TTL: int = 1800  # POI / 天气等结果缓存有效期（秒）
     CACHE_MAX_SIZE: int = 512  # 进程内缓存最大条目数（FIFO 淘汰，防无界增长）
@@ -148,7 +149,7 @@ def resolve_embedding_model() -> str:
 
 
 def require_api_keys() -> None:
-    """校验 LLM 与高德地图的必需配置，缺失时抛 RuntimeError。
+    """校验 LLM 的必需配置；天气配置在查询时检查，缺失时抛 RuntimeError。
 
     供需要真实调用外部服务的入口（Agent / API / CLI / Web）显式调用，
     而不是在模块导入时即崩溃。ollama 等本地推理服务可无密钥运行。
@@ -161,8 +162,6 @@ def require_api_keys() -> None:
         and s.LLM_PROVIDER.strip().lower() not in KEYLESS_PROVIDERS
     ):
         missing.append("LLM_API_KEY（或 ZHIPUAI_API_KEY）")
-    if not s.AMAP_API_KEY:
-        missing.append("AMAP_API_KEY")
     if missing:
         raise RuntimeError(
             "缺少必需的 API Key："

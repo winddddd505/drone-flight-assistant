@@ -10,7 +10,7 @@ class TestSettings:
 
     def test_get_settings_lazy(self, mock_env_vars):
         s = settings_module.get_settings()
-        assert s.AMAP_API_KEY == "test_amap_key"
+        assert s.QWEATHER_API_KEY == "test_qweather_key"
         assert s.ZHIPUAI_MODEL == "glm-5.1"
 
     def test_get_settings_cached(self, mock_env_vars):
@@ -25,12 +25,10 @@ class TestSettings:
 
     def test_require_keys_missing(self, monkeypatch):
         monkeypatch.setenv("ZHIPUAI_API_KEY", "")
-        monkeypatch.setenv("AMAP_API_KEY", "")
         settings_module.get_settings.cache_clear()
         with pytest.raises(RuntimeError) as exc:
             settings_module.require_api_keys()
         assert "ZHIPUAI_API_KEY" in str(exc.value)
-        assert "AMAP_API_KEY" in str(exc.value)
 
     def test_backward_compat_settings_attr(self, mock_env_vars):
         """旧的 ``from src.config.settings import settings`` 仍可用。"""
@@ -122,7 +120,6 @@ class TestResolveLlmConfig:
     def test_require_keys_with_generic_llm_key(self, monkeypatch):
         """仅配置 LLM_API_KEY（不配 ZHIPUAI_API_KEY）即可通过校验。"""
         monkeypatch.setenv("LLM_API_KEY", "sk-generic")
-        monkeypatch.setenv("AMAP_API_KEY", "amap-key")
         monkeypatch.setenv("ZHIPUAI_API_KEY", "")
         from src.config.settings import get_settings, require_api_keys
 
@@ -137,7 +134,6 @@ class TestResolveLlmConfig:
         monkeypatch.setenv("LLM_PROVIDER", "ollama")
         monkeypatch.setenv("LLM_API_KEY", "")
         monkeypatch.setenv("ZHIPUAI_API_KEY", "")
-        monkeypatch.setenv("AMAP_API_KEY", "amap-key")
         from src.config.settings import get_settings, require_api_keys
 
         get_settings.cache_clear()
