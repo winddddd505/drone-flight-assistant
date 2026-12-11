@@ -10,6 +10,7 @@
   供 SSE 端点与 Web UI 做进度展示；
 - **安全边界**：当前没有空域规则数据源或无人机判定引擎，不会给出可飞许可。
 """
+import re
 import time
 from collections.abc import AsyncGenerator
 from typing import Optional
@@ -32,6 +33,9 @@ SYSTEM_PROMPT = """你是无人机飞行条件助手的原型。
 - 绝不能仅凭天气、地图、常识或用户描述判断“可以飞”“允许起飞”或给出飞行许可；
 - 信息不足、数据源不可用或空域状态未知时，明确回答“无法确认”，并说明需核对官方渠道；
 - 对可飞性问题，只能给出核验清单及已查询到的数据，注明其局限和时效性；
+- 用户直接提供气象数值时，必须调用“检查气象阈值”；未提供或无效字段不得猜测，按工具结果显示“无法查询”；
+- 查询某时段天气时，调用“查询天气预报”并传递用户提供的作业起止时间；
+- 必须保留阈值工具返回的结论、触发项和无法查询项，不得把未触发阈值表述为获准起飞；
 - 不得编造空域状态、法规结论、气象阈值或官方许可。
 
 用简洁、清楚的中文回答，并区分已核验事实、用户提供的信息和待核验事项。"""
@@ -148,6 +152,10 @@ class TravelAssistant:
                 },
             )
             response = self._extract_response(result)
+            response = self._include_forecast_confidence(
+                response, self._forecast_tool_outputs(result)
+            )
+            response = self._include_threshold_reports(response, self._threshold_tool_outputs(result))
             usage.log()
             logger.info(
                 "Agent 对话完成 session=%s 耗时=%.2fs 输入长度=%d 输出长度=%d",
@@ -162,7 +170,9 @@ class TravelAssistant:
 
         if not response:
             # 无有效 AI 回复：返回兜底文案但不落盘，避免把占位文案当真实回复持久化
-            return EMPTY_RESPONSE_FALLBACK
+            return self._include_threshold_reports(
+                EMPTY_RESPONSE_FALLBACK, self._threshold_tool_outputs(result)
+            )
 
         # 持久化本轮对话（仅当未显式传入 chat_history 时，避免与外部状态重复写入）
         if chat_history is None:
@@ -196,6 +206,7 @@ class TravelAssistant:
         )
 
         final_text: Optional[str] = None
+        forecast_tool_outputs = []
         try:
             async for event in self.agent.astream_events(
                 {"messages": messages},
@@ -207,6 +218,11 @@ class TravelAssistant:
                     yield {"type": "tool_start", "name": event.get("name", "")}
                 elif etype == "on_tool_end":
                     yield {"type": "tool_end", "name": event.get("name", "")}
+                    if event.get("name") in {"查询实时天气", "查询天气预报", "检查气象阈值"}:
+                        tool_output = (event.get("data") or {}).get("output", "")
+                        forecast_tool_outputs.append(
+                            self._content_to_text(getattr(tool_output, "content", tool_output))
+                        )
                 elif etype == "on_chat_model_stream":
                     chunk = (event.get("data") or {}).get("chunk")
                     content = getattr(chunk, "content", "")
@@ -225,8 +241,12 @@ class TravelAssistant:
             return
 
         if not final_text:
-            yield {"type": "final", "content": EMPTY_RESPONSE_FALLBACK}
+            fallback = self._include_threshold_reports(EMPTY_RESPONSE_FALLBACK, forecast_tool_outputs)
+            yield {"type": "final", "content": fallback}
             return
+
+        final_text = self._include_forecast_confidence(final_text, forecast_tool_outputs)
+        final_text = self._include_threshold_reports(final_text, forecast_tool_outputs)
 
         # 持久化语义与 chat() 一致：显式传 history 的调用方自管状态
         if chat_history is None:
@@ -237,6 +257,71 @@ class TravelAssistant:
     # ------------------------------------------------------------------
     # 结果提取
     # ------------------------------------------------------------------
+    @staticmethod
+    def _forecast_tool_outputs(result) -> list[str]:
+        """提取本轮天气预报工具的原始结果，用于保留确定性字段。"""
+        messages = result.get("messages", []) if isinstance(result, dict) else []
+        return [
+            TravelAssistant._content_to_text(getattr(message, "content", ""))
+            for message in messages
+            if getattr(message, "type", "") == "tool"
+            and getattr(message, "name", "") == "查询天气预报"
+        ]
+
+    @staticmethod
+    def _threshold_tool_outputs(result) -> list[str]:
+        """提取天气预报及手动阈值工具中的确定性判断块。"""
+        messages = result.get("messages", []) if isinstance(result, dict) else []
+        outputs = []
+        for message in messages:
+            if getattr(message, "type", "") != "tool":
+                continue
+            if getattr(message, "name", "") not in {"查询实时天气", "查询天气预报", "检查气象阈值"}:
+                continue
+            content = TravelAssistant._content_to_text(getattr(message, "content", ""))
+            start = content.find('【气象阈值检查开始】')
+            end = content.find('【气象阈值检查结束】', start)
+            if start >= 0 and end >= 0:
+                outputs.append(content[start:end + len('【气象阈值检查结束】')])
+        return outputs
+
+    @staticmethod
+    def _include_threshold_reports(response: Optional[str], reports: list[str]) -> Optional[str]:
+        """Ensure deterministic threshold reports appear in the final answer."""
+        if not response or not reports:
+            return response
+        missing = [
+            report for report in reports
+            if '【气象阈值检查开始】' in report
+            and report not in response
+        ]
+        if not missing:
+            return response
+        return response.rstrip() + '\n\n' + '\n\n'.join(missing)
+
+    @staticmethod
+    def _include_forecast_confidence(response: Optional[str], tool_outputs: list[str]) -> Optional[str]:
+        """模型未复述时，将预报工具中的日期和时效等级补入最终回复。"""
+        if not response or not tool_outputs:
+            return response
+        confidence_by_date = {}
+        for output in tool_outputs:
+            for line in output.splitlines():
+                match = re.search(r"(\d{4}-\d{2}-\d{2}).*?预报可信度[：:]\s*([高中低])", line)
+                if match:
+                    confidence_by_date[match.group(1)] = match.group(2)
+        missing = []
+        for forecast_date, level in confidence_by_date.items():
+            already_shown = any(
+                forecast_date in line and "可信度" in line and level in line
+                for line in response.splitlines()
+            )
+            if not already_shown:
+                missing.append(f"{forecast_date}：{level}")
+        if not missing:
+            return response
+        return response.rstrip() + "\n\n预报可信度（按预报时效提示，不代表准确率）：" + "；".join(missing)
+
     @staticmethod
     def _extract_response(result) -> Optional[str]:
         """从 agent.invoke 结果中提取最后一条 AI 文本消息。
@@ -308,6 +393,10 @@ class TravelAssistant:
                 },
             )
             response = self._extract_response(result)
+            response = self._include_forecast_confidence(
+                response, self._forecast_tool_outputs(result)
+            )
+            response = self._include_threshold_reports(response, self._threshold_tool_outputs(result))
             usage.log()
             logger.info(
                 "Agent 异步对话完成 session=%s 耗时=%.2fs 输入长度=%d 输出长度=%d",
@@ -321,7 +410,9 @@ class TravelAssistant:
             return CHAT_ERROR_FALLBACK
 
         if not response:
-            return EMPTY_RESPONSE_FALLBACK
+            return self._include_threshold_reports(
+                EMPTY_RESPONSE_FALLBACK, self._threshold_tool_outputs(result)
+            )
 
         if chat_history is None:
             self._persist_turn(session_id, user_input, response)

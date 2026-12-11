@@ -70,6 +70,32 @@ class TestAStreamChat:
         assert events[2]["content"] == "北京"
         assert events[3]["content"] == "北京天气不错"
 
+    def test_final_includes_threshold_report_from_tool(self, mem_dir):
+        asst = _build(mem_dir)
+        report = (
+            "【气象阈值检查开始】\n结果：按设定阈值禁止起飞\n"
+            "触发项：平均风速 13 m/s ≥ 12 m/s\n无法查询：湿度\n【气象阈值检查结束】"
+        )
+        asst.agent.astream_events = MagicMock(
+            side_effect=_fake_astream_events(
+                [
+                    {
+                        "event": "on_tool_end",
+                        "name": "检查气象阈值",
+                        "data": {"output": report},
+                    },
+                    {
+                        "event": "on_chat_model_end",
+                        "data": {"output": AIMessage(content="天气评估已完成。")},
+                    },
+                ]
+            )
+        )
+        events = _run(asst.astream_chat("风速13 m/s", session_id="u1"))
+        final = next(event["content"] for event in events if event["type"] == "final")
+        assert "按设定阈值禁止起飞" in final
+        assert "无法查询：湿度" in final
+
     def test_final_persists_turn(self, mem_dir):
         asst = _build(mem_dir)
         asst.agent.astream_events = MagicMock(

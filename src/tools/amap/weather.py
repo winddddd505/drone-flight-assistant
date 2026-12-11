@@ -9,6 +9,10 @@ from typing import Any
 import requests
 
 from src.config.settings import get_settings
+from src.tools.amap.flight_weather_threshold import (
+    check_forecast_thresholds,
+    check_live_thresholds,
+)
 from src.utils.http import TTLCache, get_session
 
 
@@ -90,7 +94,8 @@ class WeatherTool:
         return item['id'], label + '（城市代表点）'
 
     @classmethod
-    def get_weather(cls, city: str, extensions: str = 'base') -> dict[str, Any]:
+    def get_weather(cls, city: str, extensions: str = 'base',
+                    work_start: str | None = None, work_end: str | None = None) -> dict[str, Any]:
         location, label = cls._location(city)
         forecast = extensions == 'all'
         data = cls._request('/v7/weather/3d' if forecast else '/v7/weather/now',
@@ -99,40 +104,72 @@ class WeatherTool:
             now = data.get('now')
             if not isinstance(now, dict) or not now:
                 raise WeatherError('和风天气未返回有效实时天气。')
-            return {'status': '1', 'source': '和风天气', 'lives': [{
+            live = {
                 'city': label, 'weather': now.get('text', '未知'),
                 'temperature': now.get('temp', '未知'), 'winddirection': now.get('windDir', '未知'),
                 'windpower': now.get('windScale', '未知'), 'humidity': now.get('humidity', '未知'),
                 'reporttime': now.get('obsTime', '未知'), 'windspeed': now.get('windSpeed', '未知'),
                 'precip': now.get('precip', '未知'), 'visibility': now.get('vis', '未知'),
-            }]}
+            }
+            live['threshold_report'] = check_live_thresholds(live)
+            return {'status': '1', 'source': '和风天气', 'lives': [live]}
         daily = data.get('daily')
         if not isinstance(daily, list) or not daily:
             raise WeatherError('和风天气未返回有效预报。')
         casts = []
-        for day in daily:
+        for forecast_index, day in enumerate(daily):
             try:
                 week = str(date.fromisoformat(day['fxDate']).isoweekday())
             except (KeyError, ValueError, TypeError):
                 raise WeatherError('和风天气预报日期无效。') from None
+            confidence = ('高' if forecast_index == 0 else
+                          '中' if forecast_index == 1 else '低')
             casts.append({'date': day['fxDate'], 'week': week,
                           'dayweather': day.get('textDay', '未知'), 'nightweather': day.get('textNight', '未知'),
                           'daytemp': day.get('tempMax', '未知'), 'nighttemp': day.get('tempMin', '未知'),
-                          'daywind': day.get('windDirDay', '未知'), 'daypower': day.get('windScaleDay', '未知')})
-        return {'status': '1', 'source': '和风天气', 'forecasts': [{'city': label, 'casts': casts}]}
+                          'daywind': day.get('windDirDay', '未知'), 'daypower': day.get('windScaleDay', '未知'),
+                          'confidence': confidence})
+        hourly = []
+        hourly_error = ''
+        try:
+            hourly_data = cls._request('/v7/weather/24h',
+                                       {'location': location, 'lang': 'zh', 'unit': 'm'})
+            records = hourly_data.get('hourly')
+            if isinstance(records, list):
+                for item in records:
+                    if not isinstance(item, dict):
+                        continue
+                    hourly.append({
+                        'time': item.get('fxTime', '未知'), 'weather': item.get('text', '未知'),
+                        'temperature': item.get('temp', '未知'), 'humidity': item.get('humidity', '未知'),
+                        'windspeed': item.get('windSpeed', '未知'), 'visibility': item.get('vis', '未知'),
+                        'precip': item.get('precip', '未知'), 'gust': item.get('windGust', '暂无数据'),
+                    })
+            else:
+                hourly_error = '和风天气未返回逐小时预报数据。'
+        except WeatherError:
+            hourly_error = '逐小时天气接口不可用或当前订阅无权限。'
+        threshold_report = check_forecast_thresholds(hourly, work_start, work_end)
+        return {'status': '1', 'source': '和风天气',
+                'forecasts': [{'city': label, 'casts': casts,
+                               'hourly': hourly, 'hourly_error': hourly_error,
+                               'threshold_report': threshold_report}]}
 
     @classmethod
-    async def aget_weather(cls, city: str, extensions: str = 'base') -> dict[str, Any]:
+    async def aget_weather(cls, city: str, extensions: str = 'base',
+                           work_start: str | None = None, work_end: str | None = None) -> dict[str, Any]:
         # 在线程执行带重试和缓存的同步请求，避免阻塞 API 事件循环。
-        return await asyncio.to_thread(cls.get_weather, city, extensions)
+        return await asyncio.to_thread(cls.get_weather, city, extensions, work_start, work_end)
 
     @classmethod
-    def get_weather_forecast(cls, city: str) -> dict[str, Any]:
-        return cls.get_weather(city, extensions='all')
+    def get_weather_forecast(cls, city: str, work_start: str | None = None,
+                             work_end: str | None = None) -> dict[str, Any]:
+        return cls.get_weather(city, extensions='all', work_start=work_start, work_end=work_end)
 
     @classmethod
-    async def aget_weather_forecast(cls, city: str) -> dict[str, Any]:
-        return await cls.aget_weather(city, extensions='all')
+    async def aget_weather_forecast(cls, city: str, work_start: str | None = None,
+                                    work_end: str | None = None) -> dict[str, Any]:
+        return await cls.aget_weather(city, extensions='all', work_start=work_start, work_end=work_end)
 
     @classmethod
     def format_weather_info(cls, weather_data: dict[str, Any]) -> str:
@@ -158,6 +195,9 @@ class WeatherTool:
 📡 来源：和风天气（非飞行许可）
 🕐 观测时间：{live.get('reporttime', '未知')}
 """.strip()
+        threshold_report = live.get('threshold_report')
+        if threshold_report:
+            result += '\n\n' + threshold_report
         return result
 
     @classmethod
@@ -174,7 +214,8 @@ class WeatherTool:
         if not casts:
             return "暂无天气预报信息"
 
-        lines = [f"\n📅 {forecast.get('city', '未知')} 未来天气预报："]
+        lines = [f"\n📅 {forecast.get('city', '未知')} 未来天气预报：",
+                 "可信度为预报时效提示：越接近当前时间越高，不代表天气发生概率。"]
         for cast in casts:
             date = cast.get("date", "")
             week_map = {
@@ -193,10 +234,36 @@ class WeatherTool:
             night_temp = cast.get("nighttemp", "")
             day_wind = cast.get("daywind", "")
             day_power = cast.get("daypower", "")
+            confidence = cast.get("confidence", "未知")
             lines.append(
                 f"{date} 周{week} | ☀️ 白天：{day_weather} {day_temp}℃ {day_wind}{day_power}级"
-                f" | 🌙 夜间：{night_weather} {night_temp}℃"
+                f" | 🌙 夜间：{night_weather} {night_temp}℃ | 预报可信度：{confidence}"
             )
+
+        lines.append('\n未来24小时逐小时飞行气象参考（天气预报信息，不构成飞行许可）：')
+        hourly = forecast.get('hourly') or []
+        if not hourly:
+            lines.append(forecast.get('hourly_error') or '暂无逐小时天气数据。')
+        for item in hourly:
+            weather = item.get('weather', '未知')
+            alerts = []
+            if '雷' in str(weather):
+                alerts.append('预报含雷电天气')
+            if '雾' in str(weather):
+                alerts.append('预报含雾天气')
+            alert_text = f" | 提示：{'、'.join(alerts)}" if alerts else ''
+            lines.append(
+                f"{item.get('time', '未知')} | {weather} | 气温 {item.get('temperature', '未知')}℃"
+                f" | 湿度 {item.get('humidity', '未知')}%"
+                f" | 风速 {item.get('windspeed', '未知')} km/h"
+                f" | 阵风 {item.get('gust', '暂无数据')} km/h"
+                f" | 能见度 {item.get('visibility', '未知')} km"
+                f" | 该小时降水 {item.get('precip', '未知')} mm{alert_text}"
+            )
+
+        threshold_report = forecast.get('threshold_report')
+        if threshold_report:
+            lines.extend(['', threshold_report])
 
         return "\n".join(lines)
 

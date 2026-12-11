@@ -1,4 +1,58 @@
+from src.tools.amap.flight_weather_threshold import (
+    check_forecast_thresholds,
+    check_live_thresholds,
+    check_weather_thresholds,
+)
 from src.tools.amap.weather import WeatherError, WeatherTool, coordinate
+
+
+def test_manual_thresholds_boundaries_and_unknown_values():
+    boundary = check_weather_thresholds(12, -20, 95, 5, 0)
+    assert '平均风速 12 m/s' in boundary
+    assert '湿度 95%' in boundary
+    assert '气温' not in boundary.split('触发项：', 1)[1].splitlines()[0]
+    assert '能见度' not in boundary.split('触发项：', 1)[1].splitlines()[0]
+    assert '降雨量' not in boundary.split('触发项：', 1)[1].splitlines()[0]
+    assert '无法查询：无' in boundary
+
+    missing = check_weather_thresholds(average_wind_speed_ms=13)
+    assert '按设定阈值禁止起飞' in missing
+    assert '无法查询：气温；湿度；能见度；作业时段降雨量' in missing
+
+
+def test_forecast_thresholds_filter_work_window_and_convert_wind():
+    hourly = [
+        {'time': '2026-12-11T10:00+08:00', 'windspeed': '30', 'temperature': '20',
+         'humidity': '50', 'visibility': '10', 'precip': '0'},
+        {'time': '2026-12-11T11:00+08:00', 'windspeed': '44', 'temperature': '20',
+         'humidity': '95', 'visibility': '4', 'precip': '0.1'},
+    ]
+    result = check_forecast_thresholds(hourly, '2026-12-11T10:00', '2026-12-11T12:00')
+    assert '触发项：平均风速' not in result
+    assert '湿度最高 95%' in result
+    assert '能见度最低 4 km' in result
+    assert '降雨最高 0.1 mm/h' in result
+    assert '无法查询：无' in result
+
+
+def test_forecast_thresholds_missing_window_and_invalid_values_are_unknown():
+    result = check_forecast_thresholds(
+        [{'time': '2026-12-11T10:00+08:00', 'windspeed': 'bad', 'temperature': 'unknown',
+          'humidity': None, 'visibility': None, 'precip': None}],
+        '2026-12-11T10:00', '2026-12-11T12:00',
+    )
+    assert '作业时段逐小时预报覆盖不完整' in result
+    assert '无法查询' in result
+    assert '预报平均风速' not in result
+
+
+def test_live_weather_uses_reported_values_but_not_past_rain_as_work_rain():
+    result = check_live_thresholds({
+        'windspeed': '43.2', 'temperature': '20', 'humidity': '40',
+        'visibility': '8', 'precip': '0',
+    })
+    assert '平均风速 12 m/s ≥ 12 m/s' in result
+    assert '作业时段降雨量' in result
 
 
 def test_city_lookup_and_current_weather(monkeypatch, mock_env_vars):

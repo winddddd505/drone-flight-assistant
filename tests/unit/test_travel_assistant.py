@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from src.agents.travel_assistant import TravelAssistant
 
@@ -45,6 +45,17 @@ class TestExtractResponse:
         assert TravelAssistant._content_to_text("abc") == "abc"
         assert TravelAssistant._content_to_text([{"type": "text", "text": "x"}]) == "x"
         assert TravelAssistant._content_to_text(None) == ""
+
+    def test_threshold_report_is_preserved_from_tool_result(self):
+        report = (
+            "【气象阈值检查开始】\n结果：按设定阈值禁止起飞\n"
+            "触发项：湿度 96% ≥ 95%\n无法查询：平均风速\n【气象阈值检查结束】"
+        )
+        result = {"messages": [ToolMessage(content=report, tool_call_id="call_1", name="检查气象阈值")]}
+        reports = TravelAssistant._threshold_tool_outputs(result)
+        final = TravelAssistant._include_threshold_reports("我已检查。", reports)
+        assert "按设定阈值禁止起飞" in final
+        assert "无法查询：平均风速" in final
 
 
 class TestChatErrorSanitization:
