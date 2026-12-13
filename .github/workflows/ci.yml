@@ -6,51 +6,79 @@ on:
   pull_request:
     branches: [main]
 
+# 仅授予仓库内容读取权限
+permissions:
+  contents: read
+
 jobs:
+  # ==============================
+  # 1. 项目自动化测试
+  # ==============================
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.9", "3.11"]
 
     steps:
-      - uses: actions/checkout@v4
+      # 下载项目代码
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
+      # 配置 Python 环境
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
+      # 安装项目依赖
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
+          python -m pip install -r requirements.txt -r requirements-dev.txt
 
+      # Python 静态代码检查
       - name: Lint with ruff
         run: ruff check .
 
+      # Python 代码格式检查
       - name: Check formatting with black
         run: black --check .
 
+      # 自动化测试及覆盖率检查
       - name: Run tests with coverage
-        run: pytest -q --cov=src --cov-report=term-missing --cov-fail-under=70
+        run: |
+          pytest -q --cov=src --cov-report=term-missing --cov-fail-under=70
 
+  # ==============================
+  # 2. 依赖安全审计
+  # ==============================
   audit:
-    runs-on: ubuntu-latest
-    continue-on-error: true # 漏洞披露不阻断 CI，仅报告
-    steps:
-      - uses: actions/checkout@v4
+    runs-on: ubuntu-24.04
 
+    # 暂时不让安全审计失败阻断整个 CI
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # pip-audit 要求 Python 3.10 或更高版本
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
+      # 安装审计工具和项目依赖
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pip-audit
-          pip install -r requirements.txt
+          python -m pip install pip-audit
+          python -m pip install -r requirements.txt
 
+      # 检查主依赖中的已知安全漏洞
       - name: Dependency vulnerability audit
         run: pip-audit --requirement requirements.txt
+
