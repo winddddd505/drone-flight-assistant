@@ -8,6 +8,7 @@ class FlightState(TypedDict, total=False):
     user_input: str
     task_params: dict[str, Any]
     uav_params: dict[str, Any]
+    uav_status: dict[str, Any]
     route_candidates: list[dict[str, Any]]
 
     weather_data: dict[str, Any]
@@ -24,4 +25,5 @@ class FlightState(TypedDict, total=False):
 
     status: str
     errors: list[str]
+    input_gaps: list[str]
     final_report: dict[str, Any]

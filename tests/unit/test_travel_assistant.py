@@ -64,8 +64,14 @@ class TestChatErrorSanitization:
             "src.agents.travel_assistant.build_chat_model"
         ), patch("src.agents.travel_assistant.create_react_agent"):
             from src.memory.file_memory import FileMemory
+            from src.workflows.intent_nodes import IntentClassification
 
-            return TravelAssistant(memory=FileMemory(storage_dir=str(mem_dir)))
+            assistant = TravelAssistant(memory=FileMemory(storage_dir=str(mem_dir)))
+
+        assistant.intent_classifier.invoke.return_value = IntentClassification(
+            intent="open_question", reason="test"
+        )
+        return assistant
 
     def test_chat_agent_exception_sanitized(self, mem_dir):
         asst = self._build(mem_dir)
@@ -109,7 +115,6 @@ class TestSemanticMemoryWiring:
     def test_semantic_recall_injected_and_remembered(self, mem_dir):
         """开启语义记忆后：本轮记住用户输入，下轮召回注入 SystemMessage。"""
         from langchain_core.messages import SystemMessage
-
         from src.memory.semantic import SemanticMemory
 
         asst = TestChatErrorSanitization._build(self, mem_dir)

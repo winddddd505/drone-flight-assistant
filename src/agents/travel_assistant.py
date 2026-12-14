@@ -16,7 +16,9 @@ from collections.abc import AsyncGenerator
 from typing import Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt import create_react_agent
+from langgraph.types import Command
 
 from src.config.llm import build_chat_model
 from src.config.settings import get_settings, require_api_keys
@@ -25,6 +27,10 @@ from src.memory.file_memory import FileMemory
 from src.tools import get_assistant_tools
 from src.utils.logger import logger
 from src.utils.telemetry import TokenUsageHandler
+from src.workflows.flight_graph import build_flight_graph
+from src.workflows.flight_intake import FlightTaskExtraction
+from src.workflows.intent_nodes import IntentClassification
+from src.workflows.main_graph import build_main_graph
 
 SYSTEM_PROMPT = """你是无人机飞行条件助手的原型。
 
@@ -62,6 +68,20 @@ class TravelAssistant:
         self.tools = get_assistant_tools()
         self.llm = self._init_llm()
         self.agent = self._create_agent()
+        self.intent_classifier = self.llm.with_structured_output(
+            IntentClassification, method="function_calling"
+        )
+        self.flight_extractor = self.llm.with_structured_output(
+            FlightTaskExtraction, method="function_calling"
+        )
+        self.intent_checkpointer = MemorySaver()
+        self.flight_graph = build_flight_graph()
+        self.intent_graph = build_main_graph(
+            self.intent_classifier,
+            self.flight_extractor,
+            checkpointer=self.intent_checkpointer,
+            flight_executor=self.flight_graph,
+        )
         # 会话记忆：本地文件持久化。
         self.memory: BaseMemory = memory or _default_memory()
 
@@ -106,6 +126,30 @@ class TravelAssistant:
             return chat_history
         return self.memory.get_messages(session_id, limit=0)
 
+    @staticmethod
+    def _intent_config(session_id: str) -> dict:
+        return {"configurable": {"thread_id": session_id}}
+
+    def _run_intent_graph(self, user_input: str, session_id: str) -> dict:
+        config = self._intent_config(session_id)
+        snapshot = self.intent_graph.get_state(config)
+        graph_input = (
+            Command(resume=user_input)
+            if snapshot.next
+            else {"user_input": user_input}
+        )
+        return self.intent_graph.invoke(graph_input, config=config)
+
+    async def _arun_intent_graph(self, user_input: str, session_id: str) -> dict:
+        config = self._intent_config(session_id)
+        snapshot = await self.intent_graph.aget_state(config)
+        graph_input = (
+            Command(resume=user_input)
+            if snapshot.next
+            else {"user_input": user_input}
+        )
+        return await self.intent_graph.ainvoke(graph_input, config=config)
+
     def _persist_turn(self, session_id: str, user_input: str, response: str) -> None:
         self.memory.add_messages(
             session_id,
@@ -136,6 +180,13 @@ class TravelAssistant:
         Returns:
             助手回复文本。
         """
+        intent_result = self._run_intent_graph(user_input, session_id)
+        if intent_result.get("route") != "react_agent":
+            response = intent_result["assistant_response"]
+            if chat_history is None:
+                self._persist_turn(session_id, user_input, response)
+            return response
+
         history_dicts = self._load_history(chat_history, session_id)
         messages = self._build_messages(
             history_dicts, user_input, session_id, maintain_profile=chat_history is None
@@ -200,6 +251,14 @@ class TravelAssistant:
 
         记忆语义与 :meth:`chat` 完全一致。
         """
+        intent_result = await self._arun_intent_graph(user_input, session_id)
+        if intent_result.get("route") != "react_agent":
+            response = intent_result["assistant_response"]
+            if chat_history is None:
+                self._persist_turn(session_id, user_input, response)
+            yield {"type": "final", "content": response}
+            return
+
         history_dicts = self._load_history(chat_history, session_id)
         messages = self._build_messages(
             history_dicts, user_input, session_id, maintain_profile=chat_history is None
@@ -377,6 +436,13 @@ class TravelAssistant:
 
         记忆和 token 观测语义与同步版一致。
         """
+        intent_result = await self._arun_intent_graph(user_input, session_id)
+        if intent_result.get("route") != "react_agent":
+            response = intent_result["assistant_response"]
+            if chat_history is None:
+                self._persist_turn(session_id, user_input, response)
+            return response
+
         history_dicts = self._load_history(chat_history, session_id)
         messages = self._build_messages(
             history_dicts, user_input, session_id, maintain_profile=chat_history is None

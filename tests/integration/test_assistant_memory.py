@@ -74,6 +74,11 @@ def _build_assistant(mem_dir: Path):
         "src.agents.travel_assistant.build_chat_model"
     ), patch("src.agents.travel_assistant.create_react_agent"):
         asst = TravelAssistant(memory=FileMemory(storage_dir=str(mem_dir)))
+    from src.workflows.intent_nodes import IntentClassification
+
+    asst.intent_classifier.invoke.return_value = IntentClassification(
+        intent="open_question", reason="test"
+    )
     return asst
 
 

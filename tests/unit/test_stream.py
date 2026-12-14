@@ -26,7 +26,13 @@ def _build(mem_dir):
     with patch("src.agents.travel_assistant.require_api_keys"), patch(
         "src.agents.travel_assistant.build_chat_model"
     ), patch("src.agents.travel_assistant.create_react_agent"):
-        return TravelAssistant(memory=FileMemory(storage_dir=str(mem_dir)))
+        assistant = TravelAssistant(memory=FileMemory(storage_dir=str(mem_dir)))
+    from src.workflows.intent_nodes import IntentClassification
+
+    assistant.intent_classifier.invoke.return_value = IntentClassification(
+        intent="open_question", reason="test"
+    )
+    return assistant
 
 
 def _fake_astream_events(events):

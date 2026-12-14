@@ -46,8 +46,16 @@ def _run_tool(
 
 
 def weather_node(state: FlightState) -> dict[str, Any]:
+    uav = state.get("uav_params", {})
+    model = uav.get("model")
+    weather_model_names = {
+        "DJI M4T": "M4T",
+        "DJI M350 RTK": "M350 RTK",
+        "DJI M400": "M400",
+    }
     return _run_tool(state, weather_assessment, "weather_risk", {
         "weather_data": state.get("weather_data", {}),
+        "uav_params": {**uav, "model": weather_model_names.get(model, model)},
         "task_params": state.get("task_params", {}),
     }, "气象评估")
 
@@ -69,6 +77,7 @@ def payload_node(state: FlightState) -> dict[str, Any]:
 def energy_node(state: FlightState) -> dict[str, Any]:
     return _run_tool(state, energy_assessment, "energy_result", {
         "uav_params": state.get("uav_params", {}),
+        "uav_status": state.get("uav_status", {}),
         "task_params": state.get("task_params", {}),
         "weather_data": state.get("weather_data", {}),
     }, "能耗评估")

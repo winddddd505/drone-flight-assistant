@@ -93,9 +93,38 @@ def test_unimplemented_tools_finish_as_incomplete_without_fake_scores():
         "task_risk", "comprehensive_risk", "route_selection",
     }
     for key in (
-        "weather_risk", "micro_weather_risk", "payload_risk", "energy_result",
-        "task_risk", "comprehensive_risk", "route_selection",
+        "micro_weather_risk", "payload_risk", "energy_result",
+        "comprehensive_risk", "route_selection",
     ):
         assert result[key]["status"] == "not_implemented"
         assert result[key]["risk_score"] is None
         assert result[key]["test_mode"] is False
+    assert result["weather_risk"]["status"] == "error"
+    assert result["weather_risk"]["risk_score"] is None
+    assert result["task_risk"]["status"] == "error"
+    assert result["task_risk"].get("risk_score") is None
+
+
+def test_weather_node_adapts_uav_model_name_without_changing_task_model(monkeypatch):
+    received = {}
+
+    def mock_weather(data):
+        received.update(data)
+        return {"status": "error", "risk_score": None}
+
+    monkeypatch.setattr(weather_assessment, "run", mock_weather)
+    monkeypatch.setattr(micro_weather_assessment, "run", lambda data: {"status": "not_implemented"})
+    monkeypatch.setattr(payload_assessment, "run", lambda data: {"status": "not_implemented"})
+    monkeypatch.setattr(energy_assessment, "run", lambda data: {"status": "not_implemented"})
+    monkeypatch.setattr(task_assessment, "run", lambda data: {"status": "not_implemented"})
+    monkeypatch.setattr(comprehensive_assessment, "run", lambda data: {"status": "not_implemented"})
+    monkeypatch.setattr(route_selection, "run", lambda data: {"status": "not_implemented", "all_routes": [], "best_route": None})
+
+    build_flight_graph().invoke({
+        "uav_params": {"model": "DJI M350 RTK"},
+        "task_params": {"scenario": "光伏组件与阵列运行巡检"},
+        "uav_status": {"battery_percent": 85},
+    })
+
+    assert received["uav_params"]["model"] == "M350 RTK"
+    assert received["task_params"]["scenario"] == "光伏组件与阵列运行巡检"
