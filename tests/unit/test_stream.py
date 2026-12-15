@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 
 from src.agents.travel_assistant import TravelAssistant
 from src.memory.file_memory import FileMemory
+from src.workflows.checkpointer import SQLiteCheckpointer
 
 _TMP_ROOT = Path(__file__).resolve().parent.parent / ".tmp"
 
@@ -26,7 +27,10 @@ def _build(mem_dir):
     with patch("src.agents.travel_assistant.require_api_keys"), patch(
         "src.agents.travel_assistant.build_chat_model"
     ), patch("src.agents.travel_assistant.create_react_agent"):
-        assistant = TravelAssistant(memory=FileMemory(storage_dir=str(mem_dir)))
+        assistant = TravelAssistant(
+            memory=FileMemory(storage_dir=str(mem_dir)),
+            checkpointer=SQLiteCheckpointer(mem_dir / "agent_memory.db"),
+        )
     from src.workflows.intent_nodes import IntentClassification
 
     assistant.intent_classifier.invoke.return_value = IntentClassification(

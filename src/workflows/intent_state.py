@@ -1,7 +1,7 @@
 """Shared state for conversational intent routing."""
-from typing import Literal, TypedDict
+from typing import Literal, Optional, TypedDict
 
-Intent = Literal["open_question", "flight_task", "ambiguous"]
+Intent = Literal["open_question", "flight_task", "task_update", "ambiguous"]
 
 
 class IntentState(TypedDict, total=False):
@@ -19,3 +19,13 @@ class IntentState(TypedDict, total=False):
     confirmation_input: str
     cancelled: bool
     flight_result: dict[str, object]
+    task_id: str
+    task_no: int
+    task_revision: int
+    task_status: str
+    task_confirmed: bool
+    confirmed_draft: dict[str, object]
+    changed_fields: list[str]
+    evaluation_revision: Optional[int]
+    evaluation_status: str
+    report_id: Optional[str]

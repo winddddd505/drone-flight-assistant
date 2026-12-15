@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator
 from typing import Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.prebuilt import create_react_agent
 from langgraph.types import Command
 
@@ -27,6 +27,7 @@ from src.memory.file_memory import FileMemory
 from src.tools import get_assistant_tools
 from src.utils.logger import logger
 from src.utils.telemetry import TokenUsageHandler
+from src.workflows.checkpointer import SQLiteCheckpointer
 from src.workflows.flight_graph import build_flight_graph
 from src.workflows.flight_intake import FlightTaskExtraction
 from src.workflows.intent_nodes import IntentClassification
@@ -61,6 +62,8 @@ class TravelAssistant:
         self,
         memory: Optional[BaseMemory] = None,
         history_summarizer=None,
+        *,
+        checkpointer: Optional[BaseCheckpointSaver] = None,
     ):
         # 显式校验 API Key，给出清晰错误而非晦涩的下游异常
         require_api_keys()
@@ -74,7 +77,10 @@ class TravelAssistant:
         self.flight_extractor = self.llm.with_structured_output(
             FlightTaskExtraction, method="function_calling"
         )
-        self.intent_checkpointer = MemorySaver()
+        # 使用本地 SQLite 保存可暂停的意图识别与任务收集状态，重启后可恢复。
+        self.intent_checkpointer = (
+            checkpointer if checkpointer is not None else SQLiteCheckpointer()
+        )
         self.flight_graph = build_flight_graph()
         self.intent_graph = build_main_graph(
             self.intent_classifier,
@@ -149,6 +155,24 @@ class TravelAssistant:
             else {"user_input": user_input}
         )
         return await self.intent_graph.ainvoke(graph_input, config=config)
+
+    @staticmethod
+    def _task_metadata(values: dict) -> dict:
+        """只暴露前端展示所需的任务状态，不泄露 LangGraph 内部字段。"""
+        task_id = values.get("task_id")
+        if not task_id:
+            return {}
+        return {
+            "task_id": task_id,
+            "task_revision": values.get("task_revision"),
+            "task_status": values.get("task_status"),
+            "evaluation_status": values.get("evaluation_status"),
+        }
+
+    async def aget_task_metadata(self, session_id: str) -> dict:
+        """读取普通聊天和 SSE 共用的结构化任务状态。"""
+        snapshot = await self.intent_graph.aget_state(self._intent_config(session_id))
+        return self._task_metadata(snapshot.values)
 
     def _persist_turn(self, session_id: str, user_input: str, response: str) -> None:
         self.memory.add_messages(
@@ -422,6 +446,7 @@ class TravelAssistant:
     def clear_memory(self, session_id: str = "default") -> None:
         """清空指定会话的会话记忆。"""
         self.memory.clear(session_id)
+        self.intent_checkpointer.delete_thread(session_id)
 
     # ------------------------------------------------------------------
     # 异步对话

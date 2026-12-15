@@ -9,6 +9,7 @@
 - 流式对话：``POST /chat/stream`` 以 SSE（``text/event-stream``）逐步返回
   ``{"type": "tool_start"|"token"|"final"|"error", ...}`` 事件。
 """
+import inspect
 import json
 import threading
 import time
@@ -16,15 +17,24 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 
 from src import __version__
 from src.config.settings import LLM_PRESETS, get_settings, resolve_llm_config
-from src.models.chat import ChatRequest, ChatResponse
+from src.memory.base import BaseMemory
+from src.memory.file_memory import FileMemory
+from src.models.chat import (
+    ChatRequest,
+    ChatResponse,
+    TaskDetailResponse,
+    TaskListResponse,
+    TaskMessagesResponse,
+)
 from src.utils.logger import logger
+from src.workflows.task_history import TaskHistory
 
 # ---------------------------------------------------------------------------
 # 可选鉴权：设置 API_AUTH_TOKEN 后，所有端点要求 Bearer Token
@@ -53,6 +63,10 @@ app = FastAPI(
 # 单例管理器（FastAPI 同步端点运行在线程池中，需加锁避免并发重复初始化）
 _assistant_instance = None
 _assistant_lock = threading.Lock()
+_task_history_instance = None
+_task_history_lock = threading.Lock()
+_chat_memory_instance = None
+_chat_memory_lock = threading.Lock()
 
 
 def get_assistant():
@@ -65,6 +79,57 @@ def get_assistant():
 
                 _assistant_instance = TravelAssistant()
     return _assistant_instance
+
+
+def get_task_history() -> TaskHistory:
+    """获取历史任务仓库单例。"""
+    global _task_history_instance
+    if _task_history_instance is None:
+        with _task_history_lock:
+            if _task_history_instance is None:
+                _task_history_instance = TaskHistory()
+    return _task_history_instance
+
+
+def get_chat_memory() -> BaseMemory:
+    """获取只读历史消息接口与聊天助手共用的会话记忆。"""
+    global _chat_memory_instance
+    if _chat_memory_instance is None:
+        with _chat_memory_lock:
+            if _chat_memory_instance is None:
+                _chat_memory_instance = FileMemory()
+    return _chat_memory_instance
+
+
+def _resolve_session(request: ChatRequest, history: TaskHistory) -> str:
+    """优先根据已归档任务恢复会话，并拒绝不一致的客户端标识。"""
+    if not request.task_id:
+        return request.session_id or "default"
+    if request.chat_history is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="使用 task_id 恢复任务时不能同时提交 chat_history。",
+        )
+    thread_id = history.get_thread_id(request.task_id)
+    if thread_id is None:
+        raise HTTPException(status_code=404, detail="未找到指定的历史任务。")
+    if request.session_id and request.session_id != thread_id:
+        raise HTTPException(
+            status_code=409,
+            detail="task_id 与 session_id 不属于同一会话。",
+        )
+    return thread_id
+
+
+async def _task_metadata(assistant, session_id: str) -> dict:
+    """兼容测试替身和尚未产生飞行任务的普通问答。"""
+    getter = getattr(assistant, "aget_task_metadata", None)
+    if getter is None:
+        return {}
+    result = getter(session_id)
+    if inspect.isawaitable(result):
+        result = await result
+    return result if isinstance(result, dict) else {}
 
 
 @app.middleware("http")
@@ -150,19 +215,71 @@ def get_llm_config():
     }
 
 
-@app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest, assistant=Depends(get_assistant)):
+@app.get("/api/tasks", response_model=TaskListResponse)
+def list_tasks(
+    limit: int = Query(default=10, ge=1, le=50),
+    history: TaskHistory = Depends(get_task_history),
+):
+    """查询最近更新的已确认任务，供最终前端展示历史列表。"""
+    return {"status": "ok", "data": history.list_tasks(limit)}
+
+
+@app.get("/api/tasks/{task_id}", response_model=TaskDetailResponse)
+def get_task(task_id: str, history: TaskHistory = Depends(get_task_history)):
+    """查询一个任务的完整版本和评估历史。"""
+    task = history.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="未找到指定的历史任务。")
+    return {"status": "ok", "data": task}
+
+
+@app.get("/api/tasks/{task_id}/messages", response_model=TaskMessagesResponse)
+def get_task_messages(
+    task_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    history: TaskHistory = Depends(get_task_history),
+    memory: BaseMemory = Depends(get_chat_memory),
+):
+    """读取历史任务对应的用户与助手对话，不暴露内部会话标识。"""
+    thread_id = history.get_thread_id(task_id)
+    if thread_id is None:
+        raise HTTPException(status_code=404, detail="未找到指定的历史任务。")
+    visible_messages = []
+    for message in memory.get_messages(thread_id, limit=limit):
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role in {"user", "assistant"} and isinstance(content, str) and content:
+            visible_messages.append({"role": role, "content": content})
+    return {
+        "status": "ok",
+        "data": {"task_id": task_id, "messages": visible_messages},
+    }
+
+
+@app.post("/chat", response_model=ChatResponse, response_model_exclude_none=True)
+async def chat(
+    request: ChatRequest,
+    assistant=Depends(get_assistant),
+    history: TaskHistory = Depends(get_task_history),
+):
     """对话（异步：LangGraph ``ainvoke``，工具调用在执行器线程中运行）。"""
+    session_id = _resolve_session(request, history)
     response_text = await assistant.achat(
         request.message,
         chat_history=request.history_for_agent(),
-        session_id=request.session_id or "default",
+        session_id=session_id,
     )
-    return ChatResponse(response=response_text)
+    return ChatResponse(response=response_text, **await _task_metadata(assistant, session_id))
 
 
 @app.post("/chat/stream")
-async def chat_stream(request: ChatRequest, assistant=Depends(get_assistant)):
+async def chat_stream(
+    request: ChatRequest,
+    assistant=Depends(get_assistant),
+    history: TaskHistory = Depends(get_task_history),
+):
     """流式对话（SSE）。
 
     事件流格式（``data: <json>\\n\\n``）::
@@ -172,13 +289,17 @@ async def chat_stream(request: ChatRequest, assistant=Depends(get_assistant)):
         {"type": "final", "content": "完整回复"}
         data: [DONE]
     """
+    session_id = _resolve_session(request, history)
+
     async def event_stream():
         try:
             async for event in assistant.astream_chat(
                 request.message,
                 chat_history=request.history_for_agent(),
-                session_id=request.session_id or "default",
+                session_id=session_id,
             ):
+                if event.get("type") == "final":
+                    event = {**event, **await _task_metadata(assistant, session_id)}
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:  # 流中异常也要以 error 事件收尾，避免客户端悬挂
             logger.error("SSE 流异常: %s", e, exc_info=True)

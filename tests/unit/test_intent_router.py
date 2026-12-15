@@ -1,7 +1,12 @@
 """意图与飞行流程测试，不调用真实模型或网络服务。"""
 import asyncio
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import MagicMock
+from uuid import uuid4
 
+import pytest
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -9,6 +14,7 @@ from langgraph.types import Command
 from src.agents.travel_assistant import TravelAssistant
 from src.memory.file_memory import FileMemory
 from src.workflows import build_flight_graph
+from src.workflows.checkpointer import SQLiteCheckpointer
 from src.workflows.flight_intake import (
     MISSION_SCENARIOS,
     FlightTaskExtraction,
@@ -16,6 +22,7 @@ from src.workflows.flight_intake import (
 )
 from src.workflows.intent_nodes import IntentClassification
 from src.workflows.main_graph import build_main_graph
+from src.workflows.task_history import TaskHistory
 
 
 def _graph(intent, reason="test"):
@@ -177,6 +184,137 @@ def _resumable_flight_graph(extractions):
 
 def _task_config(thread_id="stage-three-test"):
     return {"configurable": {"thread_id": thread_id}}
+
+
+@pytest.fixture
+def history_db():
+    path = Path(__file__).resolve().parents[1] / ".tmp" / f"history-{uuid4().hex}.db"
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_task_history_assigns_stable_numbers_to_legacy_records(history_db):
+    with closing(sqlite3.connect(history_db)) as db, db:
+        db.execute(
+            """
+            CREATE TABLE task_records (
+                task_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+                current_revision INTEGER NOT NULL, task_status TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+            """
+        )
+        db.executemany(
+            "INSERT INTO task_records VALUES (?, ?, 1, 'ready', ?, ?)",
+            [
+                ("b" * 32, "thread-b", "2026-12-15T02:00:00+00:00", "2026-12-15T02:00:00+00:00"),
+                ("a" * 32, "thread-a", "2026-12-15T01:00:00+00:00", "2026-12-15T01:00:00+00:00"),
+            ],
+        )
+
+    history = TaskHistory(history_db)
+    assert history.get_task("a" * 32)["task_no"] == 1
+    assert history.get_task("b" * 32)["task_no"] == 2
+    assert TaskHistory(history_db).get_task("a" * 32)["task_no"] == 1
+
+
+def test_confirmed_task_updates_version_and_invalidates_old_evaluation(history_db):
+    classifier, extractor, executor = MagicMock(), MagicMock(), MagicMock()
+    classifier.invoke.side_effect = [
+        IntentClassification(intent=intent, reason="test")
+        for intent in ("flight_task", "open_question", "task_update", "task_update", "task_update")
+    ]
+    extractor.invoke.side_effect = [
+        FlightTaskExtraction(
+            execution_time="2026-12-16T09:00:00+08:00",
+            uav_model="DJI M350 RTK",
+            mission_type="巡检",
+            battery_percent=85,
+        ),
+        FlightTaskExtraction(battery_percent=85),
+        FlightTaskExtraction(battery_percent=60),
+        FlightTaskExtraction(battery_percent=65),
+    ]
+    # 模拟旧版本有完整结果，新版本暂时缺少评估工具。
+    executor.invoke.side_effect = [
+        {"status": "completed", "final_report": {"pending_assessments": [], "summary": "旧报告"}},
+        {
+            "status": "incomplete",
+            "weather_data": {"source": "测试气象快照"},
+            "sensor_data": {"source": "测试传感器快照"},
+            "final_report": {"pending_assessments": ["weather_risk"]},
+        },
+    ]
+
+    def reopen_graph():
+        return build_main_graph(classifier, extractor, SQLiteCheckpointer(history_db), executor)
+
+    graph = reopen_graph()
+    config = _task_config("versioned-task")
+
+    draft = graph.invoke({"user_input": "评估巡检任务"}, config)
+    task_id = draft["task_id"]
+    assert draft["task_revision"] == 1
+    assert draft["task_status"] == "awaiting_confirmation"
+    assert TaskHistory(history_db).get_task(task_id) is None
+    executor.invoke.assert_not_called()
+    original = graph.invoke(Command(resume="确认"), config)
+    assert original["evaluation_revision"] == 1
+    assert original["evaluation_status"] == "completed"
+    assert original["report_id"]
+    graph = reopen_graph()
+
+    question = graph.invoke({"user_input": "巡检是什么意思？"}, config)
+    assert question["route"] == "react_agent"
+    assert question["task_id"] == task_id
+    unchanged = graph.invoke({"user_input": "将当前电量改成85%"}, config)
+    assert unchanged["task_revision"] == 1
+    assert unchanged["report_id"] == original["report_id"]
+    assert not graph.get_state(config).next
+
+    graph.invoke({"user_input": "将当前电量改成60%"}, config)
+    cancelled = graph.invoke(Command(resume="取消"), config)
+    assert cancelled["flight_draft"]["battery_percent"] == 85
+    assert cancelled["task_revision"] == 1
+    assert cancelled["report_id"] == original["report_id"]
+    history = TaskHistory(history_db).get_task(task_id)
+    assert len(history["revisions"]) == len(history["evaluations"]) == 1
+
+    proposed = graph.invoke({"user_input": "将当前电量改成65%"}, config)
+    assert proposed["task_revision"] == 1
+    assert proposed["confirmed_draft"]["battery_percent"] == 85
+    assert proposed["flight_draft"]["battery_percent"] == 65
+    assert executor.invoke.call_count == 1
+
+    latest = graph.invoke(Command(resume="确认"), config)
+    assert latest["task_id"] == task_id
+    assert latest["task_revision"] == latest["evaluation_revision"] == 2
+    assert latest["changed_fields"] == ["battery_percent"]
+    assert latest["task_status"] == "needs_reassessment"
+    assert latest["evaluation_status"] == "incomplete"
+    assert latest["report_id"] is None
+    assert "旧报告" not in str(latest["flight_result"])
+    assert "整体评估未完成" in latest["assistant_response"]
+    assert executor.invoke.call_args.args[0]["uav_status"]["battery_percent"] == 65
+
+    history = TaskHistory(history_db).get_task(task_id)
+    assert history["thread_id"] == "versioned-task"
+    assert history["task_no"] == 1
+    assert history["current_revision"] == 2
+    assert history["task_status"] == "needs_reassessment"
+    assert [row["revision"] for row in history["revisions"]] == [1, 2]
+    assert [row["snapshot"]["battery_percent"] for row in history["revisions"]] == [85, 65]
+    assert history["revisions"][1]["changed_fields"] == ["battery_percent"]
+    first, second = history["evaluations"]
+    assert first["report_id"] == original["report_id"]
+    assert first["result_snapshot"]["final_report"]["summary"] == "旧报告"
+    assert second["evaluation_status"] == "incomplete"
+    assert second["input_snapshot"]["uav_status"]["battery_percent"] == 65
+    assert second["weather_snapshot"] == {"source": "测试气象快照"}
+    assert second["sensor_snapshot"] == {"source": "测试传感器快照"}
+    assert second["result_snapshot"]["final_report"]["pending_assessments"] == ["weather_risk"]
 
 
 def test_missing_fields_resume_and_confirm_on_same_thread():

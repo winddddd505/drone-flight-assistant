@@ -6,6 +6,7 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from src.agents.travel_assistant import TravelAssistant
+from src.workflows.checkpointer import SQLiteCheckpointer
 
 _TMP_ROOT = Path(__file__).resolve().parent.parent / ".tmp"
 
@@ -66,7 +67,10 @@ class TestChatErrorSanitization:
             from src.memory.file_memory import FileMemory
             from src.workflows.intent_nodes import IntentClassification
 
-            assistant = TravelAssistant(memory=FileMemory(storage_dir=str(mem_dir)))
+            assistant = TravelAssistant(
+                memory=FileMemory(storage_dir=str(mem_dir)),
+                checkpointer=SQLiteCheckpointer(mem_dir / "agent_memory.db"),
+            )
 
         assistant.intent_classifier.invoke.return_value = IntentClassification(
             intent="open_question", reason="test"

@@ -37,6 +37,9 @@ Agent 提示词要求在空域或规则未知时回答“无法确认”，不�
 - `GET /weather/{city}?forecast=true`: 天气或预报。
 - `GET /config/llm`: 当前模型设置（密钥脱敏）。
 - `GET /docs`: 交互式 API 文档。
+- `GET /api/tasks`: 查询最近的已确认任务。
+- `GET /api/tasks/{task_id}`: 查询任务版本和评估历史。
+- 最终前端对接示例与状态说明见 `docs/frontend-api.md`。
 
 旅行专属端点 `/plan`、`/spots`、`/food`、`/hotels` 和 `/route/*` 已移除。
 
