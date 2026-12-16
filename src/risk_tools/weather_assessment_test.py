@@ -45,6 +45,12 @@ def main() -> None:
     print("\n===== 评估结果 =====")
     print(f"无人机型号：{result['drone_model']}")
     print(f"强制禁飞阈值：{'已触发' if result['hard_no_fly_triggered'] else '未触发'}")
+    if result["hard_no_fly_triggered"]:
+        for reason in result["reasons"]:
+            print(f"- {reason}")
+        print(result["aggregation_note"])
+        print("说明：" + result["disclaimer"])
+        return
     print("| 指标 | 输入值 | 可能性 | 严重性 | 单项分数 | 风险等级 | 硬性阈值 |")
     for item in result["metrics"]:
         print(
@@ -55,7 +61,6 @@ def main() -> None:
         )
     print(f"最高单项风险：{result['risk_level']}（分数 {result['risk_score']}）")
     print(result["aggregation_note"])
-    print("评估建议：" + result["decision"])
     print("说明：" + result["disclaimer"])
 
 

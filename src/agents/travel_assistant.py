@@ -13,6 +13,7 @@
 import re
 import time
 from collections.abc import AsyncGenerator
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -42,6 +43,8 @@ SYSTEM_PROMPT = """你是无人机飞行条件助手的原型。
 - 对可飞性问题，只能给出核验清单及已查询到的数据，注明其局限和时效性；
 - 用户直接提供气象数值时，必须调用“检查气象阈值”；未提供或无效字段不得猜测，按工具结果显示“无法查询”；
 - 查询某时段天气时，调用“查询天气预报”并传递用户提供的作业起止时间；
+- 天气查询优先使用用户提供的省市区或镇街名称。需要消歧时请用户选择具体地名；不要要求普通用户填写坐标或自行猜测坐标；
+- 处理“明天”等相对日期时以本轮北京时间为准。按工具返回的预报日期回答；如果请求日期不在覆盖范围内，如实说明。不要猜测接口、缓存或站点故障；
 - 必须保留阈值工具返回的结论、触发项和无法查询项，不得把未触发阈值表述为获准起飞；
 - 不得编造空域状态、法规结论、气象阈值或官方许可。
 
@@ -98,8 +101,16 @@ class TravelAssistant:
         return create_react_agent(
             model=self.llm,
             tools=self.tools,
-            prompt=SystemMessage(content=SYSTEM_PROMPT),
+            prompt=self._agent_prompt,
         )
+
+    @staticmethod
+    def _agent_prompt(state: dict) -> list:
+        beijing_now = datetime.now(timezone(timedelta(hours=8)))
+        prompt = SystemMessage(
+            content=f"{SYSTEM_PROMPT}\n本轮北京时间：{beijing_now:%Y-%m-%d %H:%M}（UTC+08:00）。"
+        )
+        return [prompt, *state["messages"]]
 
     # ------------------------------------------------------------------
     # 消息构建（chat 与 astream_chat 共用）
@@ -131,6 +142,28 @@ class TravelAssistant:
         if chat_history is not None:
             return chat_history
         return self.memory.get_messages(session_id, limit=0)
+
+    @staticmethod
+    def _is_weather_followup(user_input: str, history: list) -> bool:
+        """只承接紧邻上一轮的天气地点追问。"""
+        if len(history) < 2:
+            return False
+        question, answer = history[-2:]
+        if question.get("role") != "user" or answer.get("role") != "assistant":
+            return False
+        if not re.search(r"天气|预报|气象", question.get("content", "")):
+            return False
+        if not re.search(
+            r"请.{0,16}(?:提供|补充|选择|确认).{0,36}(?:地名|地点|经纬度|坐标|省市区|镇街|查询点)"
+            r"|是否使用.{0,45}(?:查询点|代表点)",
+            answer.get("content", ""),
+        ):
+            return False
+        reply = user_input.strip().rstrip("。！!，,")
+        return bool(re.fullmatch(
+            r"确认|是的?|好的?|可以|同意|[\u4e00-\u9fff]{1,24}(?:省|市|区|县|镇|街道)",
+            reply,
+        ))
 
     @staticmethod
     def _intent_config(session_id: str) -> dict:
@@ -205,13 +238,16 @@ class TravelAssistant:
             助手回复文本。
         """
         intent_result = self._run_intent_graph(user_input, session_id)
-        if intent_result.get("route") != "react_agent":
+        history_dicts = self._load_history(chat_history, session_id)
+        if intent_result.get("route") != "react_agent" and not (
+            intent_result.get("route") == "clarify"
+            and self._is_weather_followup(user_input, history_dicts)
+        ):
             response = intent_result["assistant_response"]
             if chat_history is None:
                 self._persist_turn(session_id, user_input, response)
             return response
 
-        history_dicts = self._load_history(chat_history, session_id)
         messages = self._build_messages(
             history_dicts, user_input, session_id, maintain_profile=chat_history is None
         )
@@ -276,14 +312,17 @@ class TravelAssistant:
         记忆语义与 :meth:`chat` 完全一致。
         """
         intent_result = await self._arun_intent_graph(user_input, session_id)
-        if intent_result.get("route") != "react_agent":
+        history_dicts = self._load_history(chat_history, session_id)
+        if intent_result.get("route") != "react_agent" and not (
+            intent_result.get("route") == "clarify"
+            and self._is_weather_followup(user_input, history_dicts)
+        ):
             response = intent_result["assistant_response"]
             if chat_history is None:
                 self._persist_turn(session_id, user_input, response)
             yield {"type": "final", "content": response}
             return
 
-        history_dicts = self._load_history(chat_history, session_id)
         messages = self._build_messages(
             history_dicts, user_input, session_id, maintain_profile=chat_history is None
         )
@@ -462,13 +501,16 @@ class TravelAssistant:
         记忆和 token 观测语义与同步版一致。
         """
         intent_result = await self._arun_intent_graph(user_input, session_id)
-        if intent_result.get("route") != "react_agent":
+        history_dicts = self._load_history(chat_history, session_id)
+        if intent_result.get("route") != "react_agent" and not (
+            intent_result.get("route") == "clarify"
+            and self._is_weather_followup(user_input, history_dicts)
+        ):
             response = intent_result["assistant_response"]
             if chat_history is None:
                 self._persist_turn(session_id, user_input, response)
             return response
 
-        history_dicts = self._load_history(chat_history, session_id)
         messages = self._build_messages(
             history_dicts, user_input, session_id, maintain_profile=chat_history is None
         )

@@ -92,10 +92,11 @@ def task_node(state: FlightState) -> dict[str, Any]:
 
 def comprehensive_node(state: FlightState) -> dict[str, Any]:
     return _run_tool(state, comprehensive_assessment, "comprehensive_risk", {
-        "weather_risk": state.get("weather_risk", {}),
+        "weather_data": state.get("weather_data", {}),
+        "uav_params": state.get("uav_params", {}),
         "micro_weather_risk": state.get("micro_weather_risk", {}),
         "payload_risk": state.get("payload_risk", {}),
-        "energy_result": state.get("energy_result", {}),
+        "route_selection": state.get("route_selection", {}),
         "task_risk": state.get("task_risk", {}),
     }, "综合风险评估")
 
@@ -104,7 +105,6 @@ def route_node(state: FlightState) -> dict[str, Any]:
     outputs = _run_tool(state, route_selection, "route_selection", {
         "task_params": state.get("task_params", {}),
         "route_candidates": state.get("route_candidates", []),
-        "comprehensive_risk": state.get("comprehensive_risk", {}),
         "energy_result": state.get("energy_result", {}),
     }, "航线选择")
     result = outputs["route_selection"]
@@ -117,7 +117,7 @@ def route_node(state: FlightState) -> dict[str, Any]:
 
 def report_node(state: FlightState) -> dict[str, Any]:
     result_fields = (
-        "weather_risk", "micro_weather_risk", "payload_risk", "energy_result",
+        "weather_risk", "payload_risk", "energy_result",
         "task_risk", "comprehensive_risk", "route_selection",
     )
     pending = [

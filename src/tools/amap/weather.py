@@ -24,6 +24,16 @@ AmapWeatherError = WeatherError  # 兼容旧异常导入
 _weather_cache = TTLCache()
 
 
+def _place_name(name: str) -> str:
+    return re.sub(r'[省市区县]$', '', name.strip())
+
+
+def _location_parts(item: dict) -> list[str]:
+    return list(dict.fromkeys(
+        _place_name(str(item[key])) for key in ('adm1', 'adm2', 'name') if item.get(key)
+    ))
+
+
 def coordinate(text: str) -> str | None:
     """识别经度,纬度；不猜测地点或转换坐标系。"""
     if ',' not in text:
@@ -66,7 +76,7 @@ class WeatherTool:
             raise WeatherError('和风天气请求失败，请检查网络、API Host 或响应格式。') from None
         if not isinstance(data, dict) or str(data.get('code')) != '200':
             code = str(data.get('code', '未知')) if isinstance(data, dict) else '未知'
-            hints = {'404': '未找到天气或地点，请提供准确城市或经纬度', '401': '认证失败，请检查 API Key', '403': '请检查接口权限', '429': '请求频率或额度受限'}
+            hints = {'404': '未找到天气或地点，请补充省市区或附近镇街名称', '401': '认证失败，请检查 API Key', '403': '请检查接口权限', '429': '请求频率或额度受限'}
             raise WeatherError('和风天气接口错误：' + hints.get(code, '服务未返回成功数据，请检查配置和服务状态') + '。')
         _weather_cache.set(cache_key, data, ttl=min(settings.CACHE_TTL, 300))
         return data
@@ -75,21 +85,42 @@ class WeatherTool:
     def _location(cls, city: str) -> tuple[str, str]:
         city = city.strip()
         if not city:
-            raise WeatherError('请提供城市名称或经度,纬度。')
+            raise WeatherError('请提供城市、区县或附近镇街名称。')
         coord = coordinate(city)
         if coord:
             return coord, f'坐标 {coord} 附近'
         if re.fullmatch(r'\d{9,}', city):
             return city, f'和风 Location ID {city}'
-        data = cls._request('/geo/v2/city/lookup', {'location': city, 'lang': 'zh', 'number': 10})
+        names = re.split(r'\s*[/／]\s*|(?<=[省市])(?=[^/／])', city)
+        wanted = [_place_name(name) for name in names]
+        data = cls._request(
+            '/geo/v2/city/lookup', {'location': wanted[-1], 'lang': 'zh', 'number': 10}
+        )
         locations = data.get('location')
-        if not isinstance(locations, list) or not locations:
-            raise WeatherError('未找到该地点，请提供经纬度；城市搜索不能精确定位农场等场所。')
-        if len(locations) != 1:
-            raise WeatherError('找到多个候选地点，请补充准确经纬度，避免查询到同名城市。')
-        item = locations[0]
-        if not isinstance(item, dict) or not item.get('id'):
-            raise WeatherError('和风城市搜索未返回有效位置。')
+        matches = {}
+        candidate_ids = set()
+        suggestions = []
+        if isinstance(locations, list):
+            for candidate in locations:
+                if not isinstance(candidate, dict) or not candidate.get('id'):
+                    continue
+                candidate_ids.add(candidate['id'])
+                parts = _location_parts(candidate)
+                if parts:
+                    suggestions.append('/'.join(parts))
+                if parts[-len(wanted):] == wanted:
+                    matches[candidate['id']] = candidate
+        if len(matches) != 1:
+            options = '、'.join(dict.fromkeys(suggestions))
+            suffix = f'候选地点：{options}。' if options else ''
+            if len(matches) > 1:
+                raise WeatherError(f'找到多个同名地点，请补充省市区名称。{suffix}')
+            if len(candidate_ids) > 1:
+                raise WeatherError(f'找到多个候选地点，无法准确匹配，请补充省市区名称。{suffix}')
+            raise WeatherError(
+                f'未能准确匹配该地点，请补充省市区或附近镇街名称。{suffix}'
+            )
+        item = next(iter(matches.values()))
         label = '/'.join(str(item[k]) for k in ('adm1', 'adm2', 'name') if item.get(k))
         return item['id'], label + '（城市代表点）'
 

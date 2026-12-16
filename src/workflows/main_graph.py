@@ -1,8 +1,11 @@
 """Top-level chat workflow with resumable task collection and confirmation."""
 from __future__ import annotations
 
+import math
 import re
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from statistics import mean
 from typing import Any
 from uuid import uuid4
 
@@ -11,8 +14,15 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from src.risk_tools.comprehensive_assessment import format_two_paragraphs
+from src.risk_tools.weather_assessment import calculate_likelihood
+from src.tools.amap.weather import WeatherError, WeatherTool
 from src.workflows.checkpointer import SQLiteCheckpointer
-from src.workflows.flight_intake import FIELD_LABELS, extract_and_validate_flight_task
+from src.workflows.flight_intake import (
+    FARM_NAME,
+    FIELD_LABELS,
+    extract_and_validate_flight_task,
+)
 from src.workflows.intent_nodes import (
     clarify_intent_node,
     classify_intent_node,
@@ -21,9 +31,112 @@ from src.workflows.intent_nodes import (
 from src.workflows.intent_state import IntentState
 from src.workflows.task_history import TaskHistory
 
+DISTRICT_NAME = "广州市从化区"
+FARM_LOCAL_TIME = timezone(timedelta(hours=8))
+ONE_HOUR = timedelta(hours=1)
+FORECAST_FIELDS = (
+    ("windspeed", "平均风速", 0, 360, mean, 3.6, "m/s"),
+    ("temperature", "气温", -100, 100, min, 1, "℃"),
+    ("humidity", "相对湿度", 0, 100, max, 1, "%"),
+    ("visibility", "能见度", 0, 100, min, 1, "km"),
+    ("precip", "降雨量", 0, 500, max, 1, "mm/h"),
+)
+
+
+def _forecast_hours(draft: dict[str, Any]) -> tuple[datetime, datetime]:
+    start = datetime.fromisoformat(draft["execution_time"]).astimezone(FARM_LOCAL_TIME)
+    first = start.replace(minute=0, second=0, microsecond=0)
+    if not draft.get("work_end"):
+        return first, first + ONE_HOUR
+    end = datetime.fromisoformat(draft["work_end"]).astimezone(FARM_LOCAL_TIME)
+    last = end.replace(minute=0, second=0, microsecond=0)
+    return first, last if end == last else last + ONE_HOUR
+
+
+def _task_forecast(draft: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    first, end = _forecast_hours(draft)
+    data: dict[str, Any] = {
+        "forecast_context": {
+            "source": "和风天气", "location": FARM_NAME, "fallback": False,
+            "start": first.isoformat(timespec="minutes"), "end": end.isoformat(timespec="minutes"),
+        },
+    }
+    context = data["forecast_context"]
+
+    hours = (end - first) // ONE_HOUR
+    if not 1 <= hours <= 24:
+        return data, ["作业时段超出当前逐小时预报的 24 小时覆盖范围。"]
+    try:
+        try:
+            location, _ = WeatherTool._location(f"{DISTRICT_NAME}/石联村光伏生态农场")
+        except WeatherError:
+            context.update(location=DISTRICT_NAME, fallback=True)
+            location, _ = WeatherTool._location(DISTRICT_NAME)
+        forecast = WeatherTool.get_weather_forecast(str(location))
+    except WeatherError as exc:
+        return data, [str(exc)]
+    records = forecast.get("forecasts") or []
+    hourly = records[0].get("hourly") if records else None
+    if not hourly:
+        error = records[0].get("hourly_error") if records else None
+        return data, [error or "和风天气未返回逐小时预报。"]
+    context["has_hourly_forecast"] = True
+
+    rows = {}
+    for row in hourly:
+        try:
+            hour = datetime.fromisoformat(row["time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if hour.tzinfo is None:
+            continue
+        hour = hour.astimezone(FARM_LOCAL_TIME)
+        if first <= hour < end and hour == hour.replace(minute=0, second=0, microsecond=0):
+            if hour in rows:
+                return data, ["和风天气返回了重复的作业时段预报。"]
+            rows[hour] = row
+    if len(rows) != hours:
+        return data, ["和风逐小时预报未完整覆盖作业时段。"]
+
+    missing = []
+    for key, label, minimum, maximum, aggregate, divisor, _ in FORECAST_FIELDS:
+        try:
+            samples = [float(row[key]) for row in rows.values()]
+            if not all(minimum <= value <= maximum and math.isfinite(value) for value in samples):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            missing.append(label)
+            continue
+        data[label] = aggregate(samples) / divisor
+        if key == "temperature":
+            data["气温范围"] = [min(samples), max(samples)]
+            data[label] = max(
+                data["气温范围"],
+                key=lambda value: (not -20 <= value <= 50, calculate_likelihood(label, value)),
+            )
+    return data, ["逐小时预报缺少有效指标：" + "、".join(missing) + "。"] if missing else []
+
+
+def _preset_task_weather(draft: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """提供演示版飞行任务的固定气象数据。"""
+    first, end = _forecast_hours(draft)
+    return {
+        "forecast_context": {
+            "source": "预设气象数据", "location": FARM_NAME, "fallback": False,
+            "preset": True, "start": first.isoformat(timespec="minutes"),
+            "end": end.isoformat(timespec="minutes"),
+        },
+        "平均风速": 7.0,
+        "气温": 13.0,
+        "相对湿度": 80.0,
+        "能见度": 10.0,
+        "降雨量": 2.3,
+    }, []
+
 
 def _flight_input(state: IntentState) -> dict[str, Any]:
     draft = state["flight_draft"]
+    weather, input_gaps = _preset_task_weather(draft)
     return {
         "user_input": state.get("flight_request", state.get("user_input", "")),
         "task_params": {
@@ -31,22 +144,67 @@ def _flight_input(state: IntentState) -> dict[str, Any]:
             "mission_type": draft["mission_type"],
             "scenario": draft["application_scenario"],
             "drone_model": draft["uav_model"],
+            **({"payload_weight_g": draft["payload_weight_g"]} if "payload_weight_g" in draft else {}),
         },
         "uav_params": {"model": draft["uav_model"]},
         "uav_status": {"battery_percent": draft["battery_percent"]},
-        "weather_data": {},
+        "weather_data": weather,
         "sensor_data": {},
         "route_candidates": [],
-        "input_gaps": [
-            "未提供作业地点或城市，无法查询作业时段天气。",
-            "尚无设备性能参数库，不能计算可靠的设备能力与能耗。",
-            "未提供现场微气象数据和候选航线。",
-        ],
+        "input_gaps": input_gaps,
         "errors": [],
     }
 
 
 def _format_flight_result(result: dict[str, Any]) -> str:
+    comprehensive = result.get("comprehensive_risk") or {}
+    if "assessment_status" in comprehensive:
+        summary, reasons = format_two_paragraphs(
+            comprehensive, payload=result.get("payload_risk")
+        ).split("\n\n", 1)
+        overall = comprehensive.get("comprehensive_risk") or {}
+        route = result.get("route_selection") or {}
+        selected = route.get("selected_route")
+        can_show_candidate = route.get("flight_allowed") is True and selected in ("R1", "R3")
+        if (
+            result.get("status") == "completed"
+            and overall.get("final_status") == "风险评估完成"
+            and not comprehensive.get("forced_no_fly")
+            and can_show_candidate
+        ):
+            summary += f"推荐航线：{selected}（预设航线，飞前复核）。"
+        else:
+            summary += "推荐航线：无。"
+        weather = result.get("weather_data") or {}
+        if context := weather.get("forecast_context"):
+            location_label = "作业地点" if context.get("preset") else "预报地点"
+            reasons += (
+                f"气象来源为{context['source']}，{location_label}为{context['location']}，"
+                f"时段为 {context['start']} 至 {context['end']}。"
+            )
+            if context["fallback"]:
+                if context.get("has_hourly_forecast"):
+                    reasons += "农场名称未能定位，使用从化区代表点预报。"
+                else:
+                    reasons += "农场名称未能定位，已尝试查询从化区代表点。"
+            metrics = [
+                f"{label} {weather[label]:g} {unit}"
+                for _, label, _, _, _, _, unit in FORECAST_FIELDS if label in weather and label != "气温"
+            ]
+            if span := weather.get("气温范围"):
+                metrics.append(f"气温 {span[0]:g} 至 {span[1]:g} ℃")
+            elif "气温" in weather:
+                metrics.append(f"气温 {weather['气温']:g} ℃")
+            if metrics:
+                reasons += "作业时段气象为" + "、".join(metrics) + "。"
+        task = result.get("task_risk") or {}
+        if task.get("status") == "success":
+            reasons += f"任务适配度：{task['suitability']}%（{task['suitability_level']}）。"
+        if result.get("status") != "completed":
+            if gaps := result.get("input_gaps"):
+                reasons += " ".join(gaps)
+            reasons += "整体评估未完成，不能据此判断可以起飞。"
+        return f"{summary}\n\n{reasons}"
     lines = ["已按确认的任务参数运行现有飞行 StateGraph。"]
     task = result.get("task_risk", {})
     if task.get("status") == "success":
@@ -54,6 +212,30 @@ def _format_flight_result(result: dict[str, Any]) -> str:
             f"任务适配度：{task['suitability']}%（{task['suitability_level']}），"
             f"应用场景：{task['scenario']}。"
         )
+    payload = result.get("payload_risk") or {}
+    if payload.get("status") == "success":
+        lines.append(
+            f"载荷评估：{payload['risk_level']}（载荷利用率 {payload['utilization_percent']:g}%）。"
+            f"实际载荷 {payload['actual_weight_g']:g} 克，项目设定上限 {payload['max_payload_g']:g} 克。"
+            f"{payload['description']}"
+        )
+    elif payload.get("status") == "error":
+        reason = "；".join(payload.get("reasons", []))
+        lines.append(f"载荷评估：无法评估。{reason}")
+    energy = result.get("energy_result") or {}
+    route = result.get("route_selection") or {}
+    if energy.get("status") == "success" and route.get("status") == "success":
+        battery = energy["inputs"]["battery_percent"]
+        lines.append(f"能耗与航线（预设航线）｜电量 {battery:g}%｜{route['selected_route']}")
+        if energy["safe_distance_km"] is not None:
+            lines.append(f"安全可用航程 {energy['safe_distance_km']:.3f} km。")
+        for item in route["all_routes"]:
+            lines.append(
+                f"{item['route']} 航程占用率 {item['risk_percent_display']:g}%（{item['risk_level']}）。"
+            )
+        lines.append(energy["message"])
+    elif energy.get("status") == "error":
+        lines.append("能耗评估：无法评估。" + "；".join(energy.get("reasons", [])))
     report = result.get("final_report") or {}
     pending = report.get("pending_assessments", [])
     if result.get("status") != "completed":
@@ -248,7 +430,7 @@ def _route_confirmation(state: IntentState) -> str:
 def ask_modification_node(_: IntentState) -> dict[str, Any]:
     return {
         "assistant_response": (
-            "请说明需要修改的项目，例如执行时间、无人机型号、任务类型或当前电量；"
+            "请说明需要修改的项目，例如执行时间、无人机型号、任务类型、当前电量或载荷重量；"
             "也可以回复“取消”。"
         )
     }
@@ -275,7 +457,8 @@ def confirmed_node(state: IntentState) -> dict[str, Any]:
     draft = state["flight_draft"]
     baseline = state.get("confirmed_draft", {})
     changed_fields = [
-        field for field in FIELD_LABELS if baseline and baseline.get(field) != draft.get(field)
+        field for field in (*FIELD_LABELS, "payload_weight_g", "work_end")
+        if baseline and baseline.get(field) != draft.get(field)
     ]
     revision = state.get("task_revision", 1)
     if changed_fields:
@@ -319,8 +502,9 @@ def execute_confirmed_flight_node(
         status = saved["evaluation_status"]
         report_id = saved["report_id"]
     else:
-        inputs = _flight_input(state)
+        inputs: dict[str, Any] = {}
         try:
+            inputs = _flight_input(state)
             result = flight_executor.invoke(deepcopy(inputs))
             status = _evaluation_status(result)
         except Exception:
