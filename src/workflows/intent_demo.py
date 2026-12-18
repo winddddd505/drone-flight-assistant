@@ -16,10 +16,9 @@ from src.workflows.flight_intake import FIELD_LABELS
 from src.workflows.main_graph import _evaluation_status, _flight_input, build_main_graph
 from src.workflows.task_history import TaskHistory
 
-EXAMPLES = {
-    "1": "帮我查一下广州市现在的天气。",
-    "2": "请评估一项光伏巡检任务。",
-}
+MEMORY_COMMAND = "查看短期和任务记忆"
+HISTORY_COMMAND = "回查历史版本"
+ASSESSMENT_COMMAND = "展示评估工作流"
 INTENTS = {
     "open_question": "开放性问题",
     "flight_task": "飞行任务",
@@ -217,7 +216,7 @@ class DemoAssistant(TravelAssistant):
         print("[任务记忆] 已确认的当前任务")
         print(f"任务 ID（task_id） {task_id} · 版本 {latest['revision']}")
         show_parameters(latest["snapshot"])
-        print("可输入「把刚才任务的电量改成 22%」，核对后回复「确认」，再输入 4 回查两版。")
+        print(f"可输入「把刚才任务的电量改成 22%」，核对后回复「确认」，再输入「{HISTORY_COMMAND}」。")
 
     async def show_assessment(self, session_id: str) -> None:
         snapshot = await self.intent_graph.aget_state(self._intent_config(session_id))
@@ -241,7 +240,7 @@ class DemoAssistant(TravelAssistant):
         print("[节点与连线] flight_graph.py · add_node() / add_edge()")
         print("           " + " → ".join(ASSESSMENT_NODES.get(node, node) for node in order))
         try:
-            if input("按回车运行评估图，或输入任意字符返回菜单 > ").strip():
+            if input("按回车运行评估图，或输入任意文字返回聊天 > ").strip():
                 return
         except EOFError:
             return
@@ -273,10 +272,9 @@ class DemoAssistant(TravelAssistant):
 
 async def main() -> None:
     print("农光智航 · 智能体流程演示")
-    print("1. 查询广州天气    2. 光伏巡检任务    0. 退出")
-    print("3. 查看短期和任务记忆    4. 回查历史版本")
-    print("5. 展示评估工作流")
-    print("也可直接输入一句话，所有操作使用同一个会话。")
+    print("直接输入一句话，例如「帮我查一下广州市现在的天气」或「请评估一项光伏巡检任务」。")
+    print(f"演示指令：{MEMORY_COMMAND}、{HISTORY_COMMAND}、{ASSESSMENT_COMMAND}、退出")
+    print("所有操作使用同一个会话。")
     assistant = None
     session_id = f"intent-demo-{uuid4().hex[:8]}"
     while True:
@@ -284,17 +282,18 @@ async def main() -> None:
             message = input("\n你 > ").strip()
         except EOFError:
             return
-        if message == "0":
+        command = message.rstrip("。！!？?").rstrip()
+        if command == "退出":
             return
         if not message:
             continue
-        if message in ("3", "4", "5"):
+        if command in (MEMORY_COMMAND, HISTORY_COMMAND, ASSESSMENT_COMMAND):
             if assistant is None:
                 print("请先完成光伏巡检任务的首次确认。")
-            elif message == "5":
+            elif command == ASSESSMENT_COMMAND:
                 await assistant.show_assessment(session_id)
             else:
-                await assistant.show_memory(session_id, history_only=message == "4")
+                await assistant.show_memory(session_id, history_only=command == HISTORY_COMMAND)
             continue
         if assistant is None:
             try:
@@ -307,9 +306,6 @@ async def main() -> None:
             except (RuntimeError, ValueError) as exc:
                 print(f"[启动失败] 请检查项目的模型配置。{exc}")
                 return
-        if message in EXAMPLES:
-            message = EXAMPLES[message]
-            print(f"[示例输入] {message}")
         assistant.showed_task = False
         assistant.agent.showed_result = False
         async for event in assistant.astream_chat(message, session_id=session_id):

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import re
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from statistics import mean
 from typing import Any
 from uuid import uuid4
@@ -19,9 +19,11 @@ from src.risk_tools.weather_assessment import calculate_likelihood
 from src.tools.amap.weather import WeatherError, WeatherTool
 from src.workflows.checkpointer import SQLiteCheckpointer
 from src.workflows.flight_intake import (
+    FARM_LOCAL_TIME,
     FARM_NAME,
     FIELD_LABELS,
     extract_and_validate_flight_task,
+    is_all_day,
 )
 from src.workflows.intent_nodes import (
     clarify_intent_node,
@@ -32,7 +34,6 @@ from src.workflows.intent_state import IntentState
 from src.workflows.task_history import TaskHistory
 
 DISTRICT_NAME = "广州市从化区"
-FARM_LOCAL_TIME = timezone(timedelta(hours=8))
 ONE_HOUR = timedelta(hours=1)
 FORECAST_FIELDS = (
     ("windspeed", "平均风速", 0, 360, mean, 3.6, "m/s"),
@@ -120,11 +121,15 @@ def _task_forecast(draft: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
 def _preset_task_weather(draft: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """提供演示版飞行任务的固定气象数据。"""
     first, end = _forecast_hours(draft)
+    start = datetime.fromisoformat(draft["execution_time"]).astimezone(FARM_LOCAL_TIME)
+    work_end = draft.get("work_end")
+    all_day = bool(work_end and is_all_day(start, datetime.fromisoformat(work_end)))
     return {
         "forecast_context": {
             "source": "预设气象数据", "location": FARM_NAME, "fallback": False,
             "preset": True, "start": first.isoformat(timespec="minutes"),
             "end": end.isoformat(timespec="minutes"),
+            "all_day": all_day,
         },
         "平均风速": 7.0,
         "气温": 13.0,
@@ -178,9 +183,14 @@ def _format_flight_result(result: dict[str, Any]) -> str:
         weather = result.get("weather_data") or {}
         if context := weather.get("forecast_context"):
             location_label = "作业地点" if context.get("preset") else "预报地点"
+            if context.get("all_day"):
+                date = datetime.fromisoformat(context["start"]).date()
+                period = f"作业日期为 {date}，评估范围为全天（北京时间）"
+            else:
+                period = f"时段为 {context['start']} 至 {context['end']}"
             reasons += (
                 f"气象来源为{context['source']}，{location_label}为{context['location']}，"
-                f"时段为 {context['start']} 至 {context['end']}。"
+                f"{period}。"
             )
             if context["fallback"]:
                 if context.get("has_hourly_forecast"):
